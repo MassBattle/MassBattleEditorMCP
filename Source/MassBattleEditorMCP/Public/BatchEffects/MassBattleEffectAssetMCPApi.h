@@ -29,6 +29,15 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|BatchEffects")
 	static FString MCP_EffectAssetReadSummary(const FString& AssetPath, const FString& OptionsJson);
 
+	/** Deep-inspect a NiagaraSystem by direct property read (UE 5.6-safe, no graph
+	 * traversal): emitters + renderers — mesh renderers dump Meshes[] entries
+	 * (mesh, binding, LOD mode), MeshIndex/VisibilityTag bindings — and the exposed
+	 * user parameters. | 直读属性深查 NiagaraSystem（UE 5.6 安全，不走图遍历）：
+	 * emitter 与 renderer——mesh renderer 展开 Meshes[] 条目（网格、绑定、LOD 模
+	 * 式）、MeshIndex/VisibilityTag 绑定——以及暴露的用户参数。 */
+	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|BatchEffects")
+	static FString MCP_EffectNSInspect(const FString& AssetPath);
+
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|BatchEffects")
 	static FString MCP_EffectAssetExportText(const FString& AssetPath, const FString& OptionsJson);
 

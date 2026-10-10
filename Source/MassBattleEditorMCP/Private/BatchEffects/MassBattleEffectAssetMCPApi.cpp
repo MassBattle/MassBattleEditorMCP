@@ -17,6 +17,12 @@
 #include "Misc/PackageName.h"
 #include "Modules/ModuleManager.h"
 #include "NiagaraSystem.h"
+#include "NiagaraCommon.h"
+#include "NiagaraEmitter.h"
+#include "NiagaraEmitterHandle.h"
+#include "NiagaraMeshRendererProperties.h"
+#include "NiagaraParameterBinding.h"
+#include "NiagaraParameterStore.h"
 #include "ObjectTools.h"
 #include "Particles/ParticleEmitter.h"
 #include "Particles/ParticleLODLevel.h"
@@ -559,11 +565,93 @@ FString UMassBattleEffectAssetMCPApi::MCP_EffectAssetGetApiStatus()
 
 	Tools.Add(Tool(TEXT("MCP_EffectAssetQuery"), TEXT("effect_asset.query"), TEXT("Query visual effect-related assets across unknown Marketplace asset types."), TEXT("QueryJson")));
 	Tools.Add(Tool(TEXT("MCP_EffectAssetReadSummary"), TEXT("effect_asset.read"), TEXT("Read a typed summary for Niagara, Cascade, material, Blueprint, or generic assets, including missing project dependency warnings."), TEXT("AssetPath, OptionsJson")));
+	Tools.Add(Tool(TEXT("MCP_EffectNSInspect"), TEXT("effect_asset.ns"), TEXT("Deep-inspect a NiagaraSystem by direct property read (UE5.6-safe): emitters, renderers, mesh renderer Meshes[] entries (mesh/binding/LOD mode), MeshIndex + VisibilityTag bindings, exposed user parameters."), TEXT("AssetPath")));
 	Tools.Add(Tool(TEXT("MCP_EffectAssetExportText"), TEXT("effect_asset.text"), TEXT("Write a deterministic text dump for close reading."), TEXT("AssetPath, OptionsJson")));
 	Tools.Add(Tool(TEXT("MCP_EffectAssetSoftDelete"), TEXT("effect_asset.lifecycle"), TEXT("Plan moving an unreferenced generic asset to trash; apply is blocked by default unless allow_unsafe_asset_move=true is supplied."), TEXT("AssetPath, OptionsJson")));
 	Tools.Add(Tool(TEXT("MCP_EffectDuplicateAsset"), TEXT("effect_asset.write"), TEXT("Duplicate an arbitrary asset into a package path."), TEXT("SourceAssetPath, NewAssetName, PackagePath, bSaveAssets")));
 	Tools.Add(Tool(TEXT("MCP_EffectDiscardUnsavedDuplicate"), TEXT("effect_asset.rollback"), TEXT("Discard only an unsaved in-memory duplicate created by this MCP session; persisted assets are always rejected."), TEXT("AssetPath")));
 	Root->SetArrayField(TEXT("tools"), Tools);
+	return ToJsonString(Root);
+}
+
+FString UMassBattleEffectAssetMCPApi::MCP_EffectNSInspect(const FString& AssetPath)
+{
+	using namespace MassBattleEffectAssetMCP;
+
+	FString LoadError;
+	UNiagaraSystem* System = Cast<UNiagaraSystem>(LoadAnyObject(AssetPath, LoadError));
+	if (!System)
+	{
+		return MakeErrorJson(LoadError.IsEmpty() ? TEXT("Asset is not a NiagaraSystem | 资产不是 NiagaraSystem") : LoadError);
+	}
+
+	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("path"), System->GetPathName());
+
+	// Exposed user parameters. | 暴露的用户参数。
+	{
+		TArray<TSharedPtr<FJsonValue>> UserParams;
+		TArray<FNiagaraVariable> Vars;
+		System->GetExposedParameters().GetParameters(Vars);
+		for (const FNiagaraVariable& Var : Vars)
+		{
+			TSharedPtr<FJsonObject> P = MakeShared<FJsonObject>();
+			P->SetStringField(TEXT("name"), Var.GetName().ToString());
+			P->SetStringField(TEXT("type"), Var.GetType().GetName());
+			UserParams.Add(MakeShared<FJsonValueObject>(P));
+		}
+		Root->SetArrayField(TEXT("user_parameters"), UserParams);
+	}
+
+	// Emitters -> renderers; mesh renderers dump Meshes[] + the index/visibility
+	// tag bindings. | emitter -> renderer；mesh renderer 展开 Meshes[] 与
+	// 下标/可见性标签绑定。
+	TArray<TSharedPtr<FJsonValue>> Emitters;
+	for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+	{
+		TSharedPtr<FJsonObject> EJson = MakeShared<FJsonObject>();
+		EJson->SetStringField(TEXT("name"), Handle.GetName().ToString());
+		EJson->SetBoolField(TEXT("enabled"), Handle.GetIsEnabled());
+		TArray<TSharedPtr<FJsonValue>> Renderers;
+		if (const FVersionedNiagaraEmitterData* Data = Handle.GetEmitterData())
+		{
+			for (const UNiagaraRendererProperties* R : Data->GetRenderers())
+			{
+				if (!R)
+				{
+					continue;
+				}
+				TSharedPtr<FJsonObject> RJson = MakeShared<FJsonObject>();
+				RJson->SetStringField(TEXT("class"), R->GetClass()->GetName());
+				if (const UNiagaraMeshRendererProperties* MR = Cast<UNiagaraMeshRendererProperties>(R))
+				{
+					TArray<TSharedPtr<FJsonValue>> Meshes;
+					for (const FNiagaraMeshRendererMeshProperties& M : MR->Meshes)
+					{
+						TSharedPtr<FJsonObject> MJson = MakeShared<FJsonObject>();
+						MJson->SetStringField(TEXT("mesh"), M.Mesh ? M.Mesh->GetPathName() : FString());
+						MJson->SetBoolField(TEXT("mesh_binding_set"), !M.MeshParameterBinding.IsSetoToDefault());
+						MJson->SetStringField(TEXT("mesh_binding"), M.MeshParameterBinding.ToString());
+						MJson->SetNumberField(TEXT("lod_mode"), static_cast<double>(static_cast<int32>(M.LODMode)));
+						Meshes.Add(MakeShared<FJsonValueObject>(MJson));
+					}
+					RJson->SetArrayField(TEXT("meshes"), Meshes);
+					// Renderer-LEVEL array binding (feeds the whole Meshes[]; an
+					// active binding overrides explicit entries at runtime).
+					// | renderer 级数组绑定（喂整个 Meshes[]；激活时运行时覆盖显式条目）。
+					RJson->SetBoolField(TEXT("meshes_binding_set"), !MR->MeshesBinding.IsSetoToDefault());
+					RJson->SetStringField(TEXT("meshes_binding"), MR->MeshesBinding.ToString());
+					RJson->SetStringField(TEXT("mesh_index_binding"), MR->MeshIndexBinding.GetName().ToString());
+					RJson->SetStringField(TEXT("visibility_tag_binding"), MR->RendererVisibilityTagBinding.GetName().ToString());
+				}
+				Renderers.Add(MakeShared<FJsonValueObject>(RJson));
+			}
+		}
+		EJson->SetArrayField(TEXT("renderers"), Renderers);
+		Emitters.Add(MakeShared<FJsonValueObject>(EJson));
+	}
+	Root->SetArrayField(TEXT("emitters"), Emitters);
+
 	return ToJsonString(Root);
 }
 
