@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "source_language": "en",
+  "files": [
+    {
+      "file": "Source/MassBattleEditorMCP/Private/BatchEffects/massbattleniagaralegacycompatibility.h",
+      "sha256": "f8e72203287b7baa7fee9f4d8320db1ed029cff2bc8385421307af6298591192"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/BatchEffects/MassBattleArmyVFXDemoActor.h",
+      "sha256": "6198855983870bf2bd7fcbbf35f862d8680f1e0223b32243739e769421f7c995"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/BatchEffects/MassBattleBatchFxTestActor.h",
+      "sha256": "75cfd4a3c2f6c1ecca1f2c5ae3756822fa1578765f93f0af239b354aef0d0372"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/BatchEffects/MassBattleEffectAssetMCPApi.h",
+      "sha256": "c2211bd611d11dd840c79ca07a7bdc05af8dbbd1865a8047fa9e3509a0f643d9"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/BatchEffects/MassBattleNiagaraMCPApi.h",
+      "sha256": "2dc343033f880b853dae4e8bb667fe66aede866aa5952d56c6046eacc1814df5"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleEditorMCP.h",
+      "sha256": "7ec6a0277f1df4178fc95a489208c93f6c25d8d3f721afc05e3aa12a3df05d3e"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleEditorMCPApi.h",
+      "sha256": "7bd6a188ec219682daaa1eccc9c380099c19c61db0358b263c02389e9a2f584f"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleEditorMCPCommandlet.h",
+      "sha256": "c6c1ca975a4d7442ecb6824a52a7360ae281757edcb312d718fefbc15be3ec06"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleEditorVatSource.h",
+      "sha256": "c04f90a2158a7dae450ada498de8db1e51a21f63c69b066fd86b2981aeb22884"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleMCPBridge.h",
+      "sha256": "525e0b40ee736eb07facbd642918df15947b1f1b2e4e60925f6120b02c8a3b44"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleMCPServerRunnable.h",
+      "sha256": "6fef2e59872d9480077ff4921b14bc206aaca1866e0e1d0042e0c2896c052f73"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleProjectileMCPApi.h",
+      "sha256": "0e4b55960309dcfc7415410db8a4db63167e36a6ec19194f7adfef9c31d4894f"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleUnitEditorMCPApi.h",
+      "sha256": "c6f16dae04ec84a929021ebc471b7debdd3b5203c6ad99bf7f26338511d97367"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleUnitMCPApi.h",
+      "sha256": "baef1232f3a80966e03afb15833e74dcb17986941bf2f1b34ae71285b6d2f910"
+    },
+    {
+      "file": "Source/MassBattleEditorMCP/Public/MassBattleUnitSource.h",
+      "sha256": "b344b2d6c93b51e631f5a4fff1c0ee9463c009eb49e1b375c5e0b47a61e74ff7"
+    }
+  ],
+  "translations": [
+    {
+      "language": "zh-CN",
+      "hits": 494,
+      "reused": 0,
+      "seeded": 0,
+      "missing": 0,
+      "stale": 0,
+      "active": 494,
+      "pending": [],
+      "memory": "d:\\ue5project\\massbattleframemcp\\project\\Docs\\TranslationMemory\\zh-CN.json"
+    }
+  ]
+}
