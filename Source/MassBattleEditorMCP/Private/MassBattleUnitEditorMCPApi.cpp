@@ -19,7 +19,7 @@
 #include "IAssetTools.h"
 #include "MassBattleEditorMCPApi.h"
 #include "MassBattleEditorStructs.h"
-#include "MassBattleFuncLibEd.h"
+#include "FuncLibs/MassBattleFuncLibEd.h"
 #include "MassBattleUnitMCPApi.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
@@ -925,30 +925,42 @@ static bool FoundAnimsHasEntries(const FFoundAnimSequences& FoundAnims)
 		|| !FoundAnims.Other.IsEmpty();
 }
 
-static EVATBakeMode ParseVatBakeMode(const TSharedPtr<FJsonObject>& Object, EVATBakeMode DefaultMode)
+static EVATRenderMode ParseVatBakeMode(const TSharedPtr<FJsonObject>& Object, EVATRenderMode DefaultMode)
 {
 	if (!Object.IsValid())
 	{
 		return DefaultMode;
 	}
 
+	// Four values since 2026-11-02. The old "Bone"/"Vertex" spellings keep parsing (values
+	// 0/1 are frozen), and the new names map onto the same two entries.
+	// | 2026-11-02 起四值。旧的 "Bone"/"Vertex" 拼写继续解析（数值 0/1 已冻结），新名字映射到
+	// 同两项。
 	FString ModeText;
 	if (Object->TryGetStringField(TEXT("Mode"), ModeText) || Object->TryGetStringField(TEXT("mode"), ModeText))
 	{
+		if (ModeText.Contains(TEXT("Actor"), ESearchCase::IgnoreCase))
+		{
+			return EVATRenderMode::Actor;
+		}
+		if (ModeText.Contains(TEXT("Sprite"), ESearchCase::IgnoreCase))
+		{
+			return EVATRenderMode::Sprite;
+		}
+		if (ModeText.Contains(TEXT("Vertex"), ESearchCase::IgnoreCase) || ModeText.Contains(TEXT("Vert"), ESearchCase::IgnoreCase))
+		{
+			return EVATRenderMode::VatVert;
+		}
 		if (ModeText.Contains(TEXT("Bone"), ESearchCase::IgnoreCase))
 		{
-			return EVATBakeMode::BoneMode;
-		}
-		if (ModeText.Contains(TEXT("Vertex"), ESearchCase::IgnoreCase))
-		{
-			return EVATBakeMode::VertexMode;
+			return EVATRenderMode::BoneCS;
 		}
 	}
 
 	double ModeNumber = static_cast<double>(static_cast<uint8>(DefaultMode));
 	if (Object->TryGetNumberField(TEXT("Mode"), ModeNumber) || Object->TryGetNumberField(TEXT("mode"), ModeNumber))
 	{
-		return static_cast<EVATBakeMode>(static_cast<uint8>(ModeNumber));
+		return static_cast<EVATRenderMode>(static_cast<uint8>(ModeNumber));
 	}
 	return DefaultMode;
 }
@@ -986,11 +998,11 @@ static TArray<FLODDataEd> ParseLODSettingsForBake(const TSharedPtr<FJsonObject>&
 			{
 				LOD.LODIndex = static_cast<int32>(Number);
 			}
-			if (Item->TryGetNumberField(TEXT("AnimBlendLevel"), Number) || Item->TryGetNumberField(TEXT("anim_blend_level"), Number))
-			{
-				LOD.AnimBlendLevel = FMath::Clamp(static_cast<int32>(Number), 1, 3);
-			}
-			LOD.Mode = ParseVatBakeMode(Item, LOD.Mode);
+			// "AnimBlendLevel" is no longer part of FLODDataEd (2026-11-02): it is derived from
+			// Mode when the settings are converted, so an incoming key is accepted and ignored.
+			// | "AnimBlendLevel" 已不属于 FLODDataEd（2026-11-02）：转换设置时按 Mode 派生，
+			// 所以传进来的这个键会被接受但忽略。
+			LOD.RenderMode = ParseVatBakeMode(Item, LOD.RenderMode);
 			Settings.Add(LOD);
 		}
 	}
@@ -1000,8 +1012,7 @@ static TArray<FLODDataEd> ParseLODSettingsForBake(const TSharedPtr<FJsonObject>&
 		FLODDataEd DefaultLOD;
 		DefaultLOD.LODIndex = 0;
 		DefaultLOD.ScreenSize = 0.0f;
-		DefaultLOD.AnimBlendLevel = 2;
-		DefaultLOD.Mode = EVATBakeMode::VertexMode;
+		DefaultLOD.RenderMode = EVATRenderMode::VatVert;
 		Settings.Add(DefaultLOD);
 	}
 	return Settings;
@@ -1031,7 +1042,9 @@ static TSharedPtr<FJsonObject> BuildRenderLodObjectFromSettings(const TArray<FLO
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetNumberField(TEXT("LODIndex"), LOD.LODIndex);
 		Data->SetNumberField(TEXT("ScreenSize"), LOD.ScreenSize);
-		Data->SetNumberField(TEXT("AnimBlendLevel"), LOD.AnimBlendLevel);
+		// Derived from the band's pipeline since 2026-11-02 — reported so the JSON keeps its shape.
+		// | 自 2026-11-02 起由本档管线派生——仍然上报，保持 JSON 形状不变。
+		Data->SetNumberField(TEXT("AnimBlendLevel"), MassBattleBlendLevelForVATMode(LOD.RenderMode));
 		RenderLOD->SetObjectField(FString::Printf(TEXT("Data%d"), Index), Data);
 	}
 	return RenderLOD;
@@ -1227,7 +1240,7 @@ static int32 UpdateVatMaterialsForLOD(UStaticMesh* StaticMesh, UAnimToTextureDat
 		{
 			SetMaterialTextureParameter(MaterialInstance, TEXT("AnimDataTex"), AnimDataTexture);
 		}
-		if (LOD.Mode == EVATBakeMode::BoneMode)
+		if (LOD.RenderMode == EVATRenderMode::BoneCS)
 		{
 			SetMaterialTextureParameter(MaterialInstance, TEXT("BonePositionTexture"), DataAsset->BonePositionTexture.LoadSynchronous());
 			SetMaterialTextureParameter(MaterialInstance, TEXT("BoneRotationTexture"), DataAsset->BoneRotationTexture.LoadSynchronous());
@@ -1238,7 +1251,7 @@ static int32 UpdateVatMaterialsForLOD(UStaticMesh* StaticMesh, UAnimToTextureDat
 			SetMaterialTextureParameter(MaterialInstance, TEXT("PositionTexture"), DataAsset->VertexPositionTexture.LoadSynchronous());
 			SetMaterialTextureParameter(MaterialInstance, TEXT("NormalTexture"), DataAsset->VertexNormalTexture.LoadSynchronous());
 		}
-		SetMaterialStaticSwitch(MaterialInstance, TEXT("BoneMode"), LOD.Mode == EVATBakeMode::BoneMode);
+		SetMaterialStaticSwitch(MaterialInstance, TEXT("BoneMode"), LOD.RenderMode == EVATRenderMode::BoneCS);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseVAT"), true);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("AutoPlay"), false);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseUV0"), DataAsset->UVChannel == 0);
@@ -1246,11 +1259,12 @@ static int32 UpdateVatMaterialsForLOD(UStaticMesh* StaticMesh, UAnimToTextureDat
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseUV2"), DataAsset->UVChannel == 2);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseUV3"), DataAsset->UVChannel == 3);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseTwoInfluences"),
-			LOD.Mode == EVATBakeMode::BoneMode && DataAsset->NumBoneInfluences == EAnimToTextureNumBoneInfluences::Two);
+			LOD.RenderMode == EVATRenderMode::BoneCS && DataAsset->NumBoneInfluences == EAnimToTextureNumBoneInfluences::Two);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseFourInfluences"),
-			LOD.Mode == EVATBakeMode::BoneMode && DataAsset->NumBoneInfluences == EAnimToTextureNumBoneInfluences::Four);
-		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseBlend2"), LOD.AnimBlendLevel == 2 || LOD.AnimBlendLevel == 3);
-		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseBlend3"), LOD.AnimBlendLevel == 3);
+			LOD.RenderMode == EVATRenderMode::BoneCS && DataAsset->NumBoneInfluences == EAnimToTextureNumBoneInfluences::Four);
+		const int32 BlendLevel = MassBattleBlendLevelForVATMode(LOD.RenderMode);
+		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseBlend2"), BlendLevel >= 2);
+		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseBlend3"), BlendLevel >= 3);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("DebugMode"), false);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("LegacyAnimData"), false);
 		MaterialInstance->UpdateStaticPermutation();
@@ -1399,7 +1413,9 @@ static TSharedPtr<FJsonObject> BakeVatWithMassBattleToolsFlow(
 
 	SetUnitPatchRenderLodFromSettings(UnitPatch, LODSettings);
 
-	TArray<FAnimToTextureAnimInfo> AnimDataForTexture;
+	// MassBattle 1.20 内部化了 ATT：CreateAnimDataTexture 吃 FMassBattleATTAnimInfo，
+	// 引擎 FAnimToTextureAnimInfo 与其字段一一对应（StartFrame/EndFrame），逐项转拷。
+	TArray<FMassBattleATTAnimInfo> AnimDataForTexture;
 	UTexture2D* AnimDataTexture = nullptr;
 	int32 TotalMaterialUpdateCount = 0;
 
@@ -1407,10 +1423,10 @@ static TSharedPtr<FJsonObject> BakeVatWithMassBattleToolsFlow(
 	{
 		DataAsset->SkeletalLODIndex = LOD.LODIndex;
 		DataAsset->StaticLODIndex = LOD.LODIndex;
-		DataAsset->Mode = (LOD.Mode == EVATBakeMode::BoneMode) ? EAnimToTextureMode::Bone : EAnimToTextureMode::Vertex;
+		DataAsset->Mode = (LOD.RenderMode == EVATRenderMode::BoneCS) ? EAnimToTextureMode::Bone : EAnimToTextureMode::Vertex;
 
 		const FString LodSuffix = FString::Printf(TEXT("_LOD%d"), LOD.LODIndex);
-		if (LOD.Mode == EVATBakeMode::BoneMode)
+		if (LOD.RenderMode == EVATRenderMode::BoneCS)
 		{
 			DataAsset->BonePositionTexture = CreateOrLoadTexture2DAsset(GeneratedPackagePath, FString::Printf(TEXT("VAT_%s_BonePosition%s"), *AssetSlug, *LodSuffix), OutSavePaths);
 			DataAsset->BoneRotationTexture = CreateOrLoadTexture2DAsset(GeneratedPackagePath, FString::Printf(TEXT("VAT_%s_BoneRotation%s"), *AssetSlug, *LodSuffix), OutSavePaths);
@@ -1425,7 +1441,7 @@ static TSharedPtr<FJsonObject> BakeVatWithMassBattleToolsFlow(
 		const bool bBakeSuccess = UAnimToTextureBPLibrary::AnimationToTexture(DataAsset);
 		TSharedPtr<FJsonObject> LodResult = MakeShared<FJsonObject>();
 		LodResult->SetNumberField(TEXT("lod_index"), LOD.LODIndex);
-		LodResult->SetStringField(TEXT("mode"), LOD.Mode == EVATBakeMode::BoneMode ? TEXT("BoneMode") : TEXT("VertexMode"));
+		LodResult->SetStringField(TEXT("mode"), MassBattleRenderModeName(LOD.RenderMode));
 		LodResult->SetBoolField(TEXT("bake_success"), bBakeSuccess);
 		LodResult->SetStringField(TEXT("bake_helper"), TEXT("AnimToTextureEditor.AnimationToTexture"));
 		if (!bBakeSuccess)
@@ -1444,7 +1460,13 @@ static TSharedPtr<FJsonObject> BakeVatWithMassBattleToolsFlow(
 
 		if (!AnimDataTexture)
 		{
-			AnimDataForTexture = DataAsset->Animations;
+			AnimDataForTexture.Reserve(DataAsset->Animations.Num());
+			for (const FAnimToTextureAnimInfo& AnimInfo : DataAsset->Animations)
+			{
+				FMassBattleATTAnimInfo& OutInfo = AnimDataForTexture.AddDefaulted_GetRef();
+				OutInfo.StartFrame = AnimInfo.StartFrame;
+				OutInfo.EndFrame = AnimInfo.EndFrame;
+			}
 			AnimDataTexture = UMassBattleFuncLibEd::CreateAnimDataTexture(AnimDataForTexture, GeneratedPackagePath, TEXT("AnimDataTex_") + AssetSlug);
 			if (AnimDataTexture)
 			{

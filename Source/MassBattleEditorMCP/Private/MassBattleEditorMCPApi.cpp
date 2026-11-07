@@ -1,6 +1,6 @@
 // Copyright (c) 2025-2026 Winyunq. All rights reserved.
 #include "MassBattleEditorMCPApi.h"
-#include "MassBattleFuncLibEd.h"
+#include "FuncLibs/MassBattleFuncLibEd.h"
 #include "MassBattleEditorStructs.h"
 #include "Fragments/Animation.h"
 #include "Fragments/Render.h"
@@ -19,7 +19,7 @@
 #include "NiagaraSystem.h"
 #include "Materials/MaterialInterface.h"
 #include "Rendering/SkeletalMeshRenderData.h"
-#include "Renderers/MassBattleAgentRenderer.h"
+#include "Rendering/MassBattleAgentRenderer.h"
 #include "StaticMeshAttributes.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Blueprint.h"
@@ -965,8 +965,10 @@ FString UMassBattleEditorMCPApi::MCP_CreateMaterialInstanceForStaticMeshWithLODs
 		}
 	}
 
-	/// 调用原始函数
-	UMassBattleFuncLibEd::CreateMaterialInstanceForStaticMeshWithLODs(InStaticMesh, PackagePath, AssetName, ParentMaterial, OriginalTexturesArray);
+	/// 调用原始函数（ParentMaterialPath 已不再参与：嫁接源改为各槽位自己的原生材质）
+	/// ParentMaterialPath stays in the tool contract so existing callers keep working, but the graft
+	/// source is now each slot's own material — the value is validated and then ignored.
+	UMassBattleFuncLibEd::CreateMaterialInstanceForStaticMeshWithLODs(InStaticMesh, PackagePath, AssetName);
 
 	const int32 MaterialTextureOverrideCount = ApplyOriginalTexturesToGeneratedVatMaterials(InStaticMesh, OriginalTexturesArray);
 
@@ -1079,8 +1081,12 @@ FString UMassBattleEditorMCPApi::MCP_FindAndFillLODSettings(const FString& Skele
 		TSharedPtr<FJsonObject> LODObj = MakeShared<FJsonObject>();
 		LODObj->SetNumberField(TEXT("ScreenSize"), LOD.ScreenSize);
 		LODObj->SetNumberField(TEXT("LODIndex"), LOD.LODIndex);
-		LODObj->SetNumberField(TEXT("AnimBlendLevel"), LOD.AnimBlendLevel);
-		LODObj->SetNumberField(TEXT("Mode"), static_cast<int32>(LOD.Mode));
+		// Blend level is derived from the band's pipeline since 2026-11-02; still reported so
+		// existing callers of this API keep seeing the number the bake will use.
+		// | 混合层级自 2026-11-02 起由本档管线派生；仍然上报，使这个 API 的既有调用方看到的
+		// 数字与烘焙实际使用的一致。
+		LODObj->SetNumberField(TEXT("AnimBlendLevel"), MassBattleBlendLevelForVATMode(LOD.RenderMode));
+		LODObj->SetNumberField(TEXT("Mode"), static_cast<int32>(LOD.RenderMode));
 		LODArray.Add(MakeShared<FJsonValueObject>(LODObj));
 	}
 	Root->SetArrayField(TEXT("lod_settings"), LODArray);
@@ -1093,8 +1099,8 @@ FString UMassBattleEditorMCPApi::MCP_FindAndFillLODSettings(const FString& Skele
 
 FString UMassBattleEditorMCPApi::MCP_CreateAnimDataTexture(const FString& AnimsInfoJson, const FString& PackagePath, const FString& AssetName)
 {
-	/// 解析动画帧信息 JSON
-	TArray<FAnimToTextureAnimInfo> Anims;
+	/// 解析动画帧信息 JSON（MassBattle 1.20 起 CreateAnimDataTexture 吃 FMassBattleATTAnimInfo）
+	TArray<FMassBattleATTAnimInfo> Anims;
 
 	TArray<TSharedPtr<FJsonValue>> JsonArray;
 	TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(AnimsInfoJson);
@@ -1108,7 +1114,7 @@ FString UMassBattleEditorMCPApi::MCP_CreateAnimDataTexture(const FString& AnimsI
 		const TSharedPtr<FJsonObject>* Obj;
 		if (!Val->TryGetObject(Obj)) continue;
 
-		FAnimToTextureAnimInfo Info;
+		FMassBattleATTAnimInfo Info;
 		Info.StartFrame = (*Obj)->GetIntegerField(TEXT("StartFrame"));
 		Info.EndFrame = (*Obj)->GetIntegerField(TEXT("EndFrame"));
 		Anims.Add(Info);
@@ -1137,8 +1143,34 @@ FString UMassBattleEditorMCPApi::MCP_CreateAnimDataTexture(const FString& AnimsI
 
 FString UMassBattleEditorMCPApi::MCP_CreateAnimsDataFromSequences(const FString& DataAssetPath, const FString& FoundAnimsJson)
 {
-	/// 加载 DataAsset
-	UAnimToTextureDataAsset* DataAsset = LoadObject<UAnimToTextureDataAsset>(nullptr, *DataAssetPath);
+	/// 加载 DataAsset。MassBattle 1.20 内部化了 ATT：优先加载 UMassBattleATTDataAsset；
+	/// 旧引擎 UAnimToTextureDataAsset（本 MCP 烘焙仍产出）则把 AnimSequences/Animations
+	/// 逐字段转拷到瞬态 UMassBattleATTDataAsset（两模型字段一一对应、索引对齐）。
+	UMassBattleATTDataAsset* DataAsset = LoadObject<UMassBattleATTDataAsset>(nullptr, *DataAssetPath);
+	if (!DataAsset)
+	{
+		if (UAnimToTextureDataAsset* EngineDataAsset = LoadObject<UAnimToTextureDataAsset>(nullptr, *DataAssetPath))
+		{
+			DataAsset = NewObject<UMassBattleATTDataAsset>(GetTransientPackage());
+			DataAsset->AnimSequences.Reserve(EngineDataAsset->AnimSequences.Num());
+			for (const FAnimToTextureAnimSequenceInfo& SeqInfo : EngineDataAsset->AnimSequences)
+			{
+				FMassBattleATTAnimSequenceInfo& OutSeq = DataAsset->AnimSequences.AddDefaulted_GetRef();
+				OutSeq.bEnabled = SeqInfo.bEnabled;
+				OutSeq.AnimSequence = SeqInfo.AnimSequence;
+				OutSeq.bUseCustomRange = SeqInfo.bUseCustomRange;
+				OutSeq.StartFrame = SeqInfo.StartFrame;
+				OutSeq.EndFrame = SeqInfo.EndFrame;
+			}
+			DataAsset->Animations.Reserve(EngineDataAsset->Animations.Num());
+			for (const FAnimToTextureAnimInfo& AnimInfo : EngineDataAsset->Animations)
+			{
+				FMassBattleATTAnimInfo& OutAnim = DataAsset->Animations.AddDefaulted_GetRef();
+				OutAnim.StartFrame = AnimInfo.StartFrame;
+				OutAnim.EndFrame = AnimInfo.EndFrame;
+			}
+		}
+	}
 	if (!DataAsset)
 	{
 		return MakeErrorJson(FString::Printf(TEXT("Failed to load AnimToTextureDataAsset: %s"), *DataAssetPath));
@@ -1272,8 +1304,11 @@ FString UMassBattleEditorMCPApi::MCP_ConvertLODSettingsToLODsData(const FString&
 		FLODDataEd Setting;
 		Setting.ScreenSize = (*Obj)->GetNumberField(TEXT("ScreenSize"));
 		Setting.LODIndex = (*Obj)->GetIntegerField(TEXT("LODIndex"));
-		Setting.AnimBlendLevel = (*Obj)->GetIntegerField(TEXT("AnimBlendLevel"));
-		Setting.Mode = static_cast<EVATBakeMode>((*Obj)->GetIntegerField(TEXT("Mode")));
+		// No AnimBlendLevel assignment: the field is gone from FLODDataEd and the conversion
+		// derives it from Mode. A caller still sending the old key is ignored, not rejected.
+		// | 不再赋值 AnimBlendLevel：该字段已从 FLODDataEd 移除，转换时按 Mode 派生。调用方
+		// 仍带旧键会被忽略，不会报错。
+		Setting.RenderMode = static_cast<EVATRenderMode>((*Obj)->GetIntegerField(TEXT("Mode")));
 		LODSettings.Add(Setting);
 	}
 

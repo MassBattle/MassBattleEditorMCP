@@ -40,6 +40,7 @@ public class MassBattleEditorMCP : ModuleRules
 				"Niagara",
 				"AnimToTexture",
 				"AnimToTextureEditor",
+				// MassBattleATT is gone: the VAT data asset now lives in MassBattle/DataAssets
 				"AnimationBlueprintLibrary",
 				"MaterialEditor",
 				"StructUtils",

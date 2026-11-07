@@ -19,7 +19,7 @@
 #include "Misc/Paths.h"
 #include "NiagaraSystem.h"
 #include "ObjectTools.h"
-#include "Renderers/MassBattleAgentRenderer.h"
+#include "Rendering/MassBattleAgentRenderer.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
