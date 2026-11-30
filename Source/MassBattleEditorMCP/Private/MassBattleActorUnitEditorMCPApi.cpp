@@ -2072,6 +2072,21 @@ static bool MaterialHasTextureValue(UMaterialInstanceConstant* Instance, const F
 			Instance, Name, EMaterialParameterAssociation::LayerParameter) == Expected;
 }
 
+// The bake writes one texture set per LOD and keeps only the last set on the data asset.
+static UTexture* LoadVatTextureForLOD(const TSoftObjectPtr<UTexture2D>& Texture, int32 BakedLOD, int32 LOD)
+{
+	const FString BakedSuffix = FString::Printf(TEXT("_LOD%d"), BakedLOD);
+	const FString AssetName = Texture.ToSoftObjectPath().GetAssetName();
+	if (LOD == BakedLOD || !AssetName.EndsWith(BakedSuffix, ESearchCase::CaseSensitive))
+	{
+		return Texture.LoadSynchronous();
+	}
+
+	const FString LodAssetName = AssetName.LeftChop(BakedSuffix.Len()) + FString::Printf(TEXT("_LOD%d"), LOD);
+	const FString Folder = FPackageName::GetLongPackagePath(Texture.ToSoftObjectPath().GetLongPackageName());
+	return Cast<UTexture2D>(FSoftObjectPath(Folder / LodAssetName + TEXT(".") + LodAssetName).TryLoad());
+}
+
 static bool MaterialHasScalarValue(UMaterialInstanceConstant* Instance, const FName Name, float Expected)
 {
 	if (!Instance)
@@ -2137,6 +2152,17 @@ static TSharedPtr<FJsonObject> BuildVatMaterialAudit(
 	ExpectedSwitches.Add(TEXT("UseFourInfluences"), bBoneMode && DataAsset->NumBoneInfluences == EMassBattleATTNumBoneInfluences::Four);
 	if (StaticMesh)
 	{
+		TMap<int32, TArray<int32>> LODsBySlot;
+		if (const FStaticMeshRenderData* RenderData = StaticMesh->GetRenderData())
+		{
+			for (int32 LODIndex = 0; LODIndex < RenderData->LODResources.Num(); ++LODIndex)
+			{
+				for (const FStaticMeshSection& Section : RenderData->LODResources[LODIndex].Sections)
+				{
+					LODsBySlot.FindOrAdd(Section.MaterialIndex).AddUnique(LODIndex);
+				}
+			}
+		}
 		for (int32 SlotIndex = 0; SlotIndex < StaticMesh->GetStaticMaterials().Num(); ++SlotIndex)
 		{
 			const FStaticMaterial& Slot = StaticMesh->GetStaticMaterials()[SlotIndex];
@@ -2222,18 +2248,27 @@ static TSharedPtr<FJsonObject> BuildVatMaterialAudit(
 					bTexturesValid = MaterialHasTextureValue(Instance, TEXT("AnimDataTex"),
 						UMaterialEditingLibrary::GetMaterialInstanceTextureParameterValue(
 							Instance, TEXT("AnimDataTex"), EMaterialParameterAssociation::LayerParameter));
-					if (bBoneMode)
+					const TArray<int32>* SlotLODs = LODsBySlot.Find(SlotIndex);
+					const int32 BakedLOD = DataAsset->StaticLODIndex;
+					const TArray<int32> DefaultLODs = { BakedLOD };
+					for (int32 LODIndex : SlotLODs ? *SlotLODs : DefaultLODs)
 					{
-						bTexturesValid = bTexturesValid
-							&& MaterialHasTextureValue(Instance, TEXT("BonePositionTexture"), DataAsset->BonePositionTexture.LoadSynchronous())
-							&& MaterialHasTextureValue(Instance, TEXT("BoneRotationTexture"), DataAsset->BoneRotationTexture.LoadSynchronous())
-							&& MaterialHasTextureValue(Instance, TEXT("BoneWeightsTexture"), DataAsset->BoneWeightTexture.LoadSynchronous());
-					}
-					else
-					{
-						bTexturesValid = bTexturesValid
-							&& MaterialHasTextureValue(Instance, TEXT("PositionTexture"), DataAsset->VertexPositionTexture.LoadSynchronous())
-							&& MaterialHasTextureValue(Instance, TEXT("NormalTexture"), DataAsset->VertexNormalTexture.LoadSynchronous());
+						if (!bTexturesValid)
+						{
+							break;
+						}
+
+						if (bBoneMode)
+						{
+							bTexturesValid = MaterialHasTextureValue(Instance, TEXT("BonePositionTexture"), LoadVatTextureForLOD(DataAsset->BonePositionTexture, BakedLOD, LODIndex))
+								&& MaterialHasTextureValue(Instance, TEXT("BoneRotationTexture"), LoadVatTextureForLOD(DataAsset->BoneRotationTexture, BakedLOD, LODIndex))
+								&& MaterialHasTextureValue(Instance, TEXT("BoneWeightsTexture"), LoadVatTextureForLOD(DataAsset->BoneWeightTexture, BakedLOD, LODIndex));
+						}
+						else
+						{
+							bTexturesValid = MaterialHasTextureValue(Instance, TEXT("PositionTexture"), LoadVatTextureForLOD(DataAsset->VertexPositionTexture, BakedLOD, LODIndex))
+								&& MaterialHasTextureValue(Instance, TEXT("NormalTexture"), LoadVatTextureForLOD(DataAsset->VertexNormalTexture, BakedLOD, LODIndex));
+						}
 					}
 				}
 				const bool bScalarsValid = DataAsset
