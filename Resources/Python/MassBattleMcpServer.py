@@ -1,13 +1,17 @@
 import asyncio
 import json
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, Literal, Optional
+from uuid import uuid4
 
 from mcp.server.fastmcp import FastMCP
 
 from mcp_config import COMMAND_TIMEOUT, CONNECT_TIMEOUT, UNREAL_HOST, UNREAL_PORT
+from massbattle_discovery import Discovery
+from massbattle_workflows import run_recipe
 
 try:
     if hasattr(sys.stdout, "reconfigure"):
@@ -21,6 +25,11 @@ logging.basicConfig(
     handlers=[logging.FileHandler("massbattle_mcp_server.log")],
 )
 logger = logging.getLogger("MassBattleMcpServer")
+
+# Optional server-wide presentation default: silent keeps commands out of the user's editor,
+# show makes them reveal panels and assets, normal is the editor's own behaviour. A per-call
+# presentation flag always wins.
+_DEFAULT_PRESENTATION = os.environ.get("MASSBATTLE_MCP_PRESENTATION", "").strip().lower() or None
 
 
 def _json_arg(value: Any, default: str = "{}") -> str:
@@ -56,6 +65,14 @@ def _json_arg_with_defaults(value: Any, defaults: Dict[str, Any]) -> str:
 class UnrealConnection:
     async def send_command(self, command: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         try:
+            # Bound the entire exchange, even if chunks keep arriving.
+            return await asyncio.wait_for(self._exchange(command, params), CONNECT_TIMEOUT + COMMAND_TIMEOUT)
+        except asyncio.TimeoutError:
+            return {"success": False, "code": "OutcomeUnknown", "command": command,
+                    "error": "Editor response deadline exceeded. Check the outcome before retrying."}
+
+    async def _exchange(self, command: str, params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(UNREAL_HOST, UNREAL_PORT),
                 timeout=CONNECT_TIMEOUT,
@@ -63,6 +80,7 @@ class UnrealConnection:
         except Exception as exc:
             return {
                 "success": False,
+                "code": "NotSent",
                 "error": f"Could not connect to MassBattleEditorMCP bridge at {UNREAL_HOST}:{UNREAL_PORT}: {exc}",
             }
 
@@ -75,7 +93,7 @@ class UnrealConnection:
 
             chunks = []
             while True:
-                chunk = await asyncio.wait_for(reader.read(4096), timeout=COMMAND_TIMEOUT)
+                chunk = await reader.read(4096)
                 if not chunk:
                     break
                 if b"\0" in chunk:
@@ -85,15 +103,16 @@ class UnrealConnection:
 
             payload = b"".join(chunks).decode("utf-8")
             if not payload:
-                return {"success": False, "error": "Empty response from Unreal MassBattleEditorMCP bridge."}
+                return {"success": False, "code": "OutcomeUnknown", "error": "Empty response. Outcome unknown. Inspect the target. Do not resubmit."}
             return json.loads(payload)
         except Exception as exc:
             logger.exception("MassBattle MCP command failed: %s", command)
-            return {"success": False, "error": str(exc), "command": command}
+            return {"success": False, "code": "OutcomeUnknown", "error": str(exc) or type(exc).__name__,
+                    "command": command, "recovery": "The editor may still finish. Do not retry until the outcome is known."}
         finally:
             writer.close()
             try:
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=CONNECT_TIMEOUT)
             except Exception:
                 pass
 
@@ -115,6 +134,8 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
 
 mcp = FastMCP("MassBattleEditorMCP", lifespan=server_lifespan)
+_discovery = Discovery()
+_recipe_lock = asyncio.Lock()
 
 
 def _unavailable_on_legacy_engine():
@@ -130,6 +151,130 @@ def _unavailable_on_legacy_engine():
 async def massbattle_ping() -> Dict[str, Any]:
     """Check whether the Unreal MassBattleEditorMCP bridge is reachable."""
     return await get_connection().send_command("ping")
+
+
+@mcp.tool()
+async def command_list(panel: str = "", contains: str = "") -> Dict[str, Any]:
+    """List every MassBattle editor command with its arguments (the live command registry manifest).
+
+    Prefer command_search for task discovery. Use this full manifest to enumerate Config.* (config asset read/write and
+    the intent catalog), Sim.* (session, entity reads), Spatial.Query, Spawn.Batch, Damage.Apply,
+    Debuff.List, Anim.* (montage/aim/look), Recipes.* (executable recipes), plus the authoring
+    families. Filter by panel (e.g. Sim, Spatial, Anim) or a substring of the id/summary. The
+    returned args carry name/type/required/default/doc; the contract lives in
+    Docs/Design/SimCommandSurface.md and Docs/Design/ConfigCommandSurface.md.
+    """
+    options: Dict[str, Any] = {}
+    if panel:
+        options["panel"] = panel
+    if contains:
+        options["contains"] = contains
+    return await get_connection().send_command("MCP_CommandList", {"OptionsJson": json.dumps(options)})
+
+
+@mcp.tool()
+async def command_describe(command_id: str) -> Dict[str, Any]:
+    """Describe one MassBattle editor command by id, exactly as command_list reports it."""
+    return await get_connection().send_command("MCP_CommandDescribe", {"CommandId": command_id})
+
+
+@mcp.tool()
+async def command_invoke(command_id: str, args: Any = None, flags: Any = None, request_id: str = "",
+                         background: bool = False) -> Dict[str, Any]:
+    """Invoke one MassBattle editor command and return its structured result.
+
+    args is the command's JSON object (see command_describe). flags is an optional JSON object:
+    {"dryRun": true} plans without writing; {"confirm": "auto"|"reject"|"interactive"} answers
+    dialogs (default auto); {"presentation": "silent"|"normal"|"show"} decides what the editor
+    shows while the command runs. silent suppresses dialogs, progress windows, tab/selection/focus
+    changes (the command may still block the game thread; it does not become asynchronous); show
+    keeps the normal UI and then reveals the affected panel and assets; normal is the default.
+    The response mirrors FMassBattleOpResult: success, ok, code, message, outputs and data. Branch
+    on code, not message. Sim.Step is asynchronous: poll the same valid world until stepPending
+    is false, userPaused is true and tick >= targetTick. Use a fresh request_id (auto-generated
+    by default) for operation_status if the connection drops. Never blindly retry an unknown write.
+    For Creator.BakeStandard or Creator.BakeComposite only, background=true returns Pending after
+    queueing on the game thread. Choose a unique request_id before sending. Poll operation_status
+    with that ID until Finished and inspect result.success. Disconnecting does not cancel a bake.
+    """
+    if not isinstance(background, bool) or background and command_id not in ("Creator.BakeStandard", "Creator.BakeComposite"):
+        return {"success": False, "code": "InvalidArgs",
+                "error": "background must be boolean and can only be enabled for Creator.BakeStandard or Creator.BakeComposite."}
+    request_id = request_id or uuid4().hex
+    if not request_id.strip() or len(request_id) > 128:
+        return {"success": False, "code": "InvalidArgs", "error": "Use a non-blank request_id up to 128 characters."}
+    if _DEFAULT_PRESENTATION:
+        if flags is None:
+            flags = {"presentation": _DEFAULT_PRESENTATION}
+        elif isinstance(flags, dict):
+            flags = dict(flags)
+            flags.setdefault("presentation", _DEFAULT_PRESENTATION)
+        elif isinstance(flags, str) and flags.strip():
+            try:
+                parsed = json.loads(flags)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                parsed.setdefault("presentation", _DEFAULT_PRESENTATION)
+                flags = parsed
+    params = {"CommandId": command_id, "ArgsJson": _json_arg(args), "FlagsJson": _json_arg(flags), "RequestId": request_id}
+    if background:
+        params["Background"] = True
+    result = await get_connection().send_command("MCP_CommandInvoke", params)
+    result.setdefault("requestId", request_id)
+    if result.get("code") == "OutcomeUnknown":
+        result["safeToRetry"] = False
+        result["recovery"] = "Poll operation_status with this requestId. Inspect the target if the receipt is missing. Do not resubmit."
+    return result
+
+
+@mcp.tool()
+async def operation_status(request_id: str) -> Dict[str, Any]:
+    """Check a command_invoke receipt without re-executing it. Pending includes the latest stage,
+    updatedAt and observed savedPackages during background baking. Finished means invocation returned.
+    Inspect result.success and any async state. The editor keeps 64 recent receipts in memory.
+    After eviction, restart or resultOmitted, inspect the target and do not resubmit an unknown write.
+    """
+    if not request_id.strip() or len(request_id) > 128:
+        return {"success": False, "code": "InvalidArgs", "error": "Use a non-blank request_id up to 128 characters."}
+    result = await get_connection().send_command("MCP_OperationStatus", {"RequestId": request_id})
+    result.setdefault("requestId", request_id)
+    if result.get("code") == "OutcomeUnknown":
+        result["safeToRetry"] = False
+        result["recovery"] = "Check the original receipt and inspect the target assets. Do not resubmit the command."
+    return result
+
+
+@mcp.tool()
+async def command_search(query: str, target: str = "", limit: int = 5, mode: str = "auto",
+                         refresh: bool = False) -> Dict[str, Any]:
+    """Start here for MassBattle tasks. Search by natural language (English or Chinese), command id
+    or field path, e.g. 'move speed', 'Move.XY.MoveSpeed', 'render band'. Optionally supply target
+    (AgentConfig, Projectile, Loot, Creator, etc.) and mode auto/read/write. Returns ranked live
+    commands, configuration intents, workflows and dedicated MCP tools. No changes are applied.
+    Fill missing inputs in the suggested call and consult command_describe before writing.
+    Look for followUp after an authorized bake. Preview with dryRun before writing. For example,
+    search for 'bake prepared ATT', 'bone trace', 'mesh attachment' or 'inspect cloth binding'.
+    Limit 1..10. Refresh after editor changes or wait up to 60 seconds for catalog expiry.
+    """
+    return await _discovery.search(command_list, command_invoke, mcp.list_tools,
+                                   query, target, limit, mode, refresh)
+
+
+@mcp.tool()
+async def recipe_run(recipe_id: str, params: Optional[Dict[str, Any]] = None, world_path: str = "",
+                     execute: bool = False, timeout_seconds: float = 60) -> Dict[str, Any]:
+    """Preview a reviewed simulation recipe from Recipes.List. Set execute=true only to change a
+    live game world. Supply world_path from Sim.Status to pin the target. Runs silent, waits for steps,
+    binds entity handles and checks assertions. Stops on first failure without rollback. The response
+    includes effects and up to ten entries per array per step. Deadline is 0..600 seconds exclusive of 0.
+    """
+    if execute and _recipe_lock.locked():
+        return {"success": False, "code": "RecipeBusy", "error": "Another simulation recipe is active."}
+    if execute:
+        async with _recipe_lock:
+            return await run_recipe(command_invoke, recipe_id, params or {}, world_path, True, timeout_seconds)
+    return await run_recipe(command_invoke, recipe_id, params or {}, world_path, False, timeout_seconds)
 
 
 @mcp.tool()
@@ -506,37 +651,92 @@ async def effect_duplicate_asset(source_asset_path: str, new_asset_name: str, pa
     )
 
 
-@_unavailable_on_legacy_engine()
-async def batch_fx_read_renderer_defaults(target_class_path: str) -> Dict[str, Any]:
-    """Read AMassBattleFxRenderer Blueprint class defaults used by newly placed actors."""
-    return await get_connection().send_command(
-        "MCP_BatchFxReadRendererDefaults",
-        {"TargetClassPath": target_class_path},
+@mcp.tool()
+async def batch_fx_get_api_status() -> Dict[str, Any]:
+    """List live Batch FX commands and their schemas, missing command IDs and Niagara graph limits."""
+    return await get_connection().send_command("MCP_BatchFxGetApiStatus")
+
+
+@mcp.tool()
+async def batch_fx_inspect(system: str, request_id: str = "", purpose: str = "") -> Dict[str, Any]:
+    """Read the full Batch FX compatibility matrix. Specify purpose to check one use, e.g.
+    meshAttachments for the finished system or colliderBakeTemplate for a source template.
+    Check batch_fx_get_api_status for the live purpose schema. Omit it on older editors.
+    """
+    args = {"system": system}
+    if purpose:
+        args["purpose"] = purpose
+    return await command_invoke("BatchFX.Inspect", args, request_id=request_id)
+
+
+@mcp.tool()
+async def batch_fx_read_renderer_defaults(target_class_path: str, request_id: str = "") -> Dict[str, Any]:
+    """Read Batch FX renderer Blueprint defaults by package, object or generated class path.
+    Use data.classPath for RendererClass. Subtype is a tag. Returns the system, NDC, batch size,
+    pooling cooldown and mesh attachment capability.
+    """
+    return await command_invoke("BatchFX.ReadRenderer", {"renderer": target_class_path}, request_id=request_id)
+
+
+async def _batch_fx_write(command_id, args, dry_run, confirm, presentation, request_id):
+    if type(dry_run) is not bool or confirm not in ("reject", "auto"):
+        return {"success": False, "code": "InvalidArgs", "error": "Use a boolean dry_run and confirm=auto or reject."}
+    flags = {"dryRun": dry_run, "confirm": confirm}
+    if presentation is not None:
+        flags["presentation"] = presentation
+    return await command_invoke(command_id, {k: v for k, v in args.items() if v is not None}, flags, request_id)
+
+
+@mcp.tool()
+async def batch_fx_set_renderer_defaults(
+    target_class_path: str,
+    niagara_system_path: Optional[str] = None,
+    ndc_burst_fx_path: Optional[str] = None,
+    subtype: Optional[int] = None,
+    render_batch_size: Optional[int] = None,
+    pooling_cooldown: Optional[float] = None,
+    save_assets: bool = True,
+    mesh_attachments: Optional[bool] = None,
+    dry_run: bool = True,
+    confirm: Literal["auto", "reject"] = "auto",
+    presentation: Optional[Literal["silent", "normal", "show"]] = None,
+    request_id: str = "",
+) -> Dict[str, Any]:
+    """Preview a Batch FX renderer Blueprint update. Omitted properties keep their existing values.
+    Apply with dry_run=false after review. save_assets=false applies in memory only. RendererClass
+    selects the renderer. Subtype is a tag. Inspect the returned data.saved and read defaults back.
+    """
+    settings = {"system": niagara_system_path, "ndc": ndc_burst_fx_path, "subtype": subtype,
+                "batchSize": render_batch_size, "poolingCooldown": pooling_cooldown,
+                "meshAttachments": mesh_attachments}
+    if type(save_assets) is not bool or all(value is None for value in settings.values()):
+        return {"success": False, "code": "InvalidArgs",
+                "error": "Specify a renderer setting and a boolean save_assets policy."}
+    return await _batch_fx_write(
+        "BatchFX.ConfigureRenderer", {"renderer": target_class_path, **settings, "save": save_assets},
+        dry_run, confirm, presentation, request_id,
     )
 
 
-@_unavailable_on_legacy_engine()
-async def batch_fx_set_renderer_defaults(
-    target_class_path: str,
-    niagara_system_path: str,
-    ndc_burst_fx_path: str,
-    subtype: int,
-    render_batch_size: int = 2048,
-    pooling_cooldown: float = 3.0,
-    save_assets: bool = True,
+@mcp.tool()
+async def batch_fx_bake_mesh(
+    output: str,
+    mesh: str,
+    material: Optional[str] = None,
+    template: Optional[str] = None,
+    dry_run: bool = True,
+    confirm: Literal["auto", "reject"] = "auto",
+    presentation: Optional[Literal["silent", "normal", "show"]] = None,
+    request_id: str = "",
 ) -> Dict[str, Any]:
-    """Set AMassBattleFxRenderer Blueprint CDO defaults for a batched FX subtype."""
-    return await get_connection().send_command(
-        "MCP_BatchFxSetRendererDefaults",
-        {
-            "TargetClassPath": target_class_path,
-            "NiagaraSystemPath": niagara_system_path,
-            "NdcBurstFxPath": ndc_burst_fx_path,
-            "SubType": subtype,
-            "RenderBatchSize": render_batch_size,
-            "PoolingCooldown": pooling_cooldown,
-            "bSaveAssets": save_assets,
-        },
+    """Preview baking a new Batch FX Niagara GPU mesh system for User.ColliderPose attachments.
+    Provide a new /Game/ output package and a static mesh. Optional material overrides all sections.
+    Omit template to use the registered attached GPU template. dry_run=false compiles and saves the
+    new asset. Existing packages are never overwritten. Inspect the output with batch_fx_inspect.
+    """
+    return await _batch_fx_write(
+        "ColliderFX.Bake", {"output": output, "mesh": mesh, "material": material, "template": template},
+        dry_run, confirm, presentation, request_id,
     )
 
 

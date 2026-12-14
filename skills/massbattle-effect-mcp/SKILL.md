@@ -1,9 +1,31 @@
 ---
 name: massbattle-effect-mcp
-description: Convert arbitrary Unreal VFX into source-faithful Niagara systems that consume the MassBattleFrame Batch FX interface. Use for inspecting, exporting, comparing, graph-editing, manifest-translating, and runtime-validating Burst or Attached batch effects while preserving source visual semantics. Route direct damage wiring to massbattle-instant-damage-fx and travelling projectile gameplay to massbattle-projectile-authoring; both routes use this same conversion contract for their visuals.
+description: Inspect Niagara compatibility, bake a Batch FX mesh system, configure an AMassBattleFxRenderer Blueprint, or wire local projectile mesh attachments. Check live capabilities before planning graph edits or source-faithful translation.
 ---
 
 # MassBattle Effect MCP
+
+## UE 5.6 Batch FX workflow
+
+1. Follow the project's editor ownership policy. Check `batch_fx_get_api_status()` for registered commands, argument schemas and missing IDs. Discovery uses `command_search(query="batch fx", refresh=true)`. A new server process is needed to refresh the Python tool list after installing a new server version.
+2. Find assets with `effect_asset_query`. Call `batch_fx_inspect(system="/MassBattle/Core/Templates/NS_FxRendererTemplate")` to check the source. Review `data.emitters`, `userParameters`, `diagnostics` and `compatibility` with `attachedGPU`, `burst`, `meshAttachments` and `colliderBakeTemplate` reported separately. Use package paths or matching object paths.
+3. For a new attached mesh system, preview `batch_fx_bake_mesh(output="/Game/FX/NS_Attached", mesh="/Game/FX/SM_Marker")`. Supply `material` to override all sections or `template` to select a compatible attached GPU source. The default template is the one shown above. The output must be a new package under `/Game/`. Preview validates inputs. Only a reviewed call with `dry_run=false` and `confirm="auto"` compiles and saves. Inspect the output and verify mesh attachment compatibility and the direct `User.ColliderPose` texture binding.
+4. Read `batch_fx_read_renderer_defaults(target_class_path="/Game/FX/BP_Marker")`. A Blueprint package, object or generated class path is valid. Use a project-owned renderer Blueprint. Preserve the source when making a variant. Preview `batch_fx_set_renderer_defaults(target_class_path="/Game/FX/BP_Marker", niagara_system_path="/Game/FX/NS_Attached", mesh_attachments=true)`. Supply `ndc_burst_fx_path` if the renderer needs a channel. Omitted settings keep their values. Review the changes, then repeat with `dry_run=false` only for an authorized edit. The default saves the Blueprint. `save_assets=false` changes the loaded defaults in memory. Check `data.saved` and read the defaults back.
+5. Use the returned `data.classPath` as `RendererClass` on the appropriate record. The runtime can create the renderer from the class and share its batches. No level actor is required. `subtype` is a tag and style selects a visual variant. Keep unbatched payloads empty for mesh attachment hosts.
+
+For generic command clients, use `command_invoke` with the exact arguments from `command_describe`. The operations are `BatchFX.Inspect`, `BatchFX.ReadRenderer`, `BatchFX.ConfigureRenderer` and `ColliderFX.Bake`. Explicitly set `flags={"dryRun":true}` when previewing a raw command. Only the two Python write tools default to previews. Use a unique `request_id` for each invocation and `operation_status(request_id)` after a lost response. On `OutcomeUnknown`, read the destination before any retry. A successful preview does not prove that a package was saved or that an emitter rendered.
+
+Before applying a renderer patch, check ownership of unsaved Blueprint edits. Saving writes the entire dirty package, even when a supplied value already matches. The Python setter requires a setting. A raw `BatchFX.ConfigureRenderer` call containing only `renderer` and `save=true` can persist earlier in-memory edits. Reserve that call for an explicitly approved package save.
+
+### Projectile attachment ownership
+
+Use `ProjectileSpawn.OnHitMesh` for a visual transfer on terminal Agent contact. Select `Inline` to use the enabled projectile `Visualize.RendererClass` with an optional renderer override. Select `AttachedFx` for a single matching `OnBirth.SpawnFx` entry. Enable the birth event and entry, use `AtSelf`, set `bAttached=true` and `bLockstepNetworked=false`, and put that exact renderer class in `OnHitMesh.RendererClass`. Keep the host alive through contact. The attached host must be local. Network-synchronized FX cannot be rebound.
+
+Choose `HitBone` for the nearest posed shape, `Bone` for a named or indexed skeleton bone, `Collider` for a simulated shape, or `Entity` for the logical parent. Set `Offset` and a finite positive `LifeSpan`. The projectile must actually terminate on the entity hit. Contact transfer runs independently of damage. A visual attachment never determines a gameplay hit.
+
+### Graph capabilities
+
+The dedicated mesh bake creates a new system from a compatible template. It cannot reproduce arbitrary source effects. This bridge leaves general Niagara graph editing, graph comparison and manifest translation unregistered. If a task needs those operations, identify the missing editor operation and preserve the source. A working MCP connection does not add native graph APIs. The graph-specific sections below apply only to a service that explicitly advertises each required operation. Skip them for the UE 5.6 mesh bake above.
 
 ## Boundary
 
@@ -37,7 +59,7 @@ Mass projectile Entity owns travel/collision/damage/lifecycle
 
 This routing does not create a second Niagara interpretation. Launch, flight, hit, removal, aura, trail, and impact visuals all use the same source-faithful MassBattleFrame conversion contract.
 
-Effect MCP itself does not lay out levels, but the task workflow must use the available Unreal/level tools to place the generated `AMassBattleFxRenderer` actor and runtime-test it. Do not shift placement back to the user when the editor MCP can perform it.
+Only run runtime validation within the authorization for the current task. A placed renderer is optional.
 
 ## Safety
 
@@ -80,14 +102,14 @@ Use these generic effect-asset and MassBattle batch-FX MCP tools when available:
 - `MCP_EffectAssetSoftDelete(AssetPath, OptionsJson)`: plan moving unreferenced assets to trash. Default to dry-run; live asset moves are blocked unless `allow_unsafe_asset_move=true` is explicitly supplied after referencers and editor state are reviewed.
 - `MCP_EffectDuplicateAsset(SourceAssetPath, NewAssetName, PackagePath, bSaveAssets)`: duplicate reference/template assets. This is additive and does not delete or rewrite the source.
 - `MCP_EffectDiscardUnsavedDuplicate(AssetPath)`: rollback only a duplicate created unsaved by this MCP session. It rejects any asset package that exists on disk and is intended for failed manifest items, not general deletion.
-- `MCP_BatchFxReadRendererDefaults(TargetClassPath)`: read `AMassBattleFxRenderer` Blueprint CDO defaults inherited by newly placed actors.
-- `MCP_BatchFxSetRendererDefaults(TargetClassPath, NiagaraSystemPath, NdcBurstFxPath, SubType, RenderBatchSize, PoolingCooldown, bSaveAssets)`: configure an `AMassBattleFxRenderer` Blueprint CDO for a batched FX subtype. This does not place the actor in a level.
+- `MCP_BatchFxReadRendererDefaults(TargetClassPath)` reads the renderer class defaults through `BatchFX.ReadRenderer`.
+- `MCP_BatchFxSetRendererDefaults` accepts the legacy renderer fields. Always pass `FlagsJson={"dryRun":true}` to preview. The complete positional legacy payload with an explicit save policy can apply immediately.
 
-Large Niagara graph edits can legitimately take minutes. The bundled Python transport uses a 5-second connection timeout and a separate 600-second command-response timeout; the Unreal bridge also waits 600 seconds by default and accepts `GameThreadTimeoutSeconds` (30–3600) per command. If a command reaches that limit, its queued game-thread task may still finish. Read the target back before retrying so the same graph edit is not applied twice.
+The bundled Python transport allows 5 seconds for connection and 630 seconds for a response. The editor waits 600 seconds by default. A timeout can leave the queued operation running.
 
 Use Unit MCP only to apply an already-designed effect to a unit config. Use Niagara MCP to understand or author Niagara reference assets.
 
-## Workflow
+## Source translation when native graph operations are available
 
 1. Inventory the source path with `MCP_NiagaraQuery`; record the exact source count and exclude previously generated targets.
 2. Read every source with `MCP_NiagaraReadSummary`. Export text and read graphs for systems with SpawnRate curves, delayed bursts, SpawnPerUnit, ribbons, events, simulation stages, or mixed CPU/GPU emitters.
@@ -157,10 +179,10 @@ When the source effect type is unknown:
    - Burst: `NDC_BurstFx` fields `BurstLocation`, `BurstOrientation`, `BurstScale`, `SubType`, `Style`.
    - Attached: `LocationArray_Attached`, `OrientationArray_Attached`, `ScaleArray_Attached`, `IsHiddenArray_Attached`, `NiagaraIDIndex_Attached`, `NiagaraIDAcquireTag_Attached`, optional `StyleArray_Attached`.
 8. Duplicate `BP_FxRendererTemplate` with `MCP_DuplicateClassAsset` or a generic asset duplicate, then call `MCP_BatchFxSetRendererDefaults`.
-9. Use the available Unreal/level MCP to place one instance of the generated FX renderer Blueprint in the test level. It must exist at BeginPlay because `AMassBattleFxRenderer::BeginPlay` registers the subtype with `MassBattleSubsystem->FxRenderers`.
-10. Before and after placement, use `MCP_BatchFxReadRendererDefaults` plus actor readback to verify the Blueprint defaults and level instance. The expected Burst path has a non-null Niagara system, a non-null `NDC_BurstFx`, and the same `SubType` that unit `FFxConfig` uses.
+9. Read back the generated class path and confirm the Blueprint defaults.
+10. For Burst, verify the Niagara system and its matching `NDC_BurstFx` channel.
 11. Use Unit MCP to merge a `FFxConfig` into `Hit.SpawnFx`, `Death.SpawnFx`, `Appear.SpawnFx`, `Attack.SpawnFx`, or `Select.SpawnOnSelected.SpawnFx`.
-12. For `FFxConfig`, leave unbatched assets empty and set `SubType`, `StyleType`, `bAttached`, `Quantity`, `Delay`, `LifeSpan`, and `Transform`. In the current project JSON merge path, `SubType` and `StyleType` should be strings such as `SubType35` and `Style0`.
+12. For `FFxConfig`, leave unbatched assets empty and set `RendererClass`, `bAttached`, `Delay`, `LifeSpan`, and `Transform`. Inspect the schema for the optional `SubType_Index` and `StyleType_Index` fields.
 13. Run translation comparison and paired visual validation before counting the item as converted. If the existing Mass Battle payload cannot express source timing or ownership semantics, report the missing field/adapter instead of changing the effect.
 
 ## Merge Write Shape

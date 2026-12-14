@@ -12,6 +12,7 @@
 #include "HAL/FileManager.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstance.h"
+#include "Mcp/MassBattleEditorCommandRegistry.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -478,7 +479,7 @@ static TSharedPtr<FJsonObject> BuildAssetSummary(UObject* Object, const TSharedP
 	else if (UNiagaraSystem* NiagaraSystem = Cast<UNiagaraSystem>(Object))
 	{
 		Root->SetStringField(TEXT("asset_kind"), TEXT("niagara_system"));
-		Root->SetStringField(TEXT("recommended_reader"), TEXT("Use the UE 5.8 main branch for Niagara graph inspection; UE 5.6 keeps this generic asset summary only."));
+		Root->SetStringField(TEXT("recommended_reader"), TEXT("Use MCP_EffectNSInspect for emitter properties or BatchFX.Inspect for Batch FX compatibility. MCP_BatchFxGetApiStatus lists live commands."));
 		Root->SetBoolField(TEXT("ready_to_run"), NiagaraSystem->IsReadyToRun());
 		Root->SetNumberField(TEXT("warmup_time"), NiagaraSystem->GetWarmupTime());
 	}
@@ -570,6 +571,33 @@ FString UMassBattleEffectAssetMCPApi::MCP_EffectAssetGetApiStatus()
 	Tools.Add(Tool(TEXT("MCP_EffectAssetSoftDelete"), TEXT("effect_asset.lifecycle"), TEXT("Plan moving an unreferenced generic asset to trash; apply is blocked by default unless allow_unsafe_asset_move=true is supplied."), TEXT("AssetPath, OptionsJson")));
 	Tools.Add(Tool(TEXT("MCP_EffectDuplicateAsset"), TEXT("effect_asset.write"), TEXT("Duplicate an arbitrary asset into a package path."), TEXT("SourceAssetPath, NewAssetName, PackagePath, bSaveAssets")));
 	Tools.Add(Tool(TEXT("MCP_EffectDiscardUnsavedDuplicate"), TEXT("effect_asset.rollback"), TEXT("Discard only an unsaved in-memory duplicate created by this MCP session; persisted assets are always rejected."), TEXT("AssetPath")));
+	Tools.Add(Tool(TEXT("MCP_BatchFxGetApiStatus"), TEXT("batch_fx.status"), TEXT("List the registered Batch FX commands, parameters and matching Python tools."), TEXT("")));
+	const TSharedRef<FJsonObject> Batch = MakeShared<FJsonObject>();
+	Batch->SetBoolField(TEXT("success"), true);
+	Batch->SetStringField(TEXT("rendererIdentity"), TEXT("RendererClass"));
+	Batch->SetBoolField(TEXT("niagaraGraphEditing"), false);
+	TArray<TSharedPtr<FJsonValue>> Commands;
+	TArray<TSharedPtr<FJsonValue>> Missing;
+	const auto AddCommand = [&](const TCHAR* CommandId, const TCHAR* PythonTool, const TCHAR* Alias = nullptr)
+	{
+		const FMassBattleCommandDesc* Desc = FMassBattleEditorCommandRegistry::Get().Find(CommandId);
+		if (!Desc)
+		{
+			Missing.Add(MakeShared<FJsonValueString>(CommandId));
+			return;
+		}
+		const TSharedRef<FJsonObject> Entry = FMassBattleEditorCommandRegistry::DescribeJson(*Desc);
+		Entry->SetStringField(TEXT("tool"), PythonTool);
+		if (Alias) Entry->SetStringField(TEXT("bridgeAlias"), Alias);
+		Commands.Add(MakeShared<FJsonValueObject>(Entry));
+	};
+	AddCommand(TEXT("BatchFX.Inspect"), TEXT("batch_fx_inspect"));
+	AddCommand(TEXT("BatchFX.ReadRenderer"), TEXT("batch_fx_read_renderer_defaults"), TEXT("MCP_BatchFxReadRendererDefaults"));
+	AddCommand(TEXT("BatchFX.ConfigureRenderer"), TEXT("batch_fx_set_renderer_defaults"), TEXT("MCP_BatchFxSetRendererDefaults"));
+	AddCommand(TEXT("ColliderFX.Bake"), TEXT("batch_fx_bake_mesh"));
+	Batch->SetArrayField(TEXT("commands"), Commands);
+	Batch->SetArrayField(TEXT("missing"), Missing);
+	Root->SetObjectField(TEXT("batch_fx"), Batch);
 	Root->SetArrayField(TEXT("tools"), Tools);
 	return ToJsonString(Root);
 }

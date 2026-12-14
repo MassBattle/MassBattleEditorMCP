@@ -4,15 +4,9 @@
 
 ## Current Branch And Compatibility Policy
 
-**Current branch: `5.6` — Unreal Engine 5.6.** This compatibility branch includes the open-source core MCP workflows, but does not include Niagara MCP or Batch FX MCP.
+**The UE 5.6 branch supports Batch FX inspection, renderer Blueprint defaults and baking a new attached GPU mesh system.** Run `batch_fx_get_api_status()` against the editor to see the registered commands, their argument schemas and any missing operations.
 
-| Branch | Unreal Engine | Core MCP | Niagara MCP | Batch FX MCP | Batch-effect workflow |
-| --- | --- | :---: | :---: | :---: | --- |
-| `main` | UE 5.8 | Included | Included | Included | Use the MCP tools with AI, or send source VFX assets to the author for customization. |
-| `5.7` | UE 5.7 | Included | Not included | Not included | Send source VFX assets and requirements to the author for batch-effect customization. |
-| **`5.6` (current)** | UE 5.6 | Included | Not included | Not included | Send source VFX assets and requirements to the author for batch-effect customization. |
-
-MassBattleEditorMCP is a free and open-source project, not a commercial plugin, so it does not promise that every feature will be compatible with every Unreal Engine version. The small UE 5.8 API differences in the core MCP have already been adapted on the `5.6` and `5.7` branches. The only remaining version limitation is Niagara MCP and Batch FX MCP: both depend extensively on internal UE 5.8 `NiagaraEditor` APIs.
+The dedicated mesh bake uses a compatible template. Arbitrary Niagara graph editing and manifest translation are unavailable on this bridge. Check each connected editor's capabilities before using graph-specific examples.
 
 At the project-plugin level, MassBattleEditorMCP depends only on [Mass Battle Frame](https://github.com/MassBattle/MassBattleFrame). All remaining native dependencies are shipped with Unreal Engine; the optional Python bridge requires Python 3.10 or newer and the `mcp` Python package. This repository is licensed under the [MIT License](LICENSE).
 
@@ -20,7 +14,7 @@ Batch effects are a real production requirement. If you use UE 5.6 or 5.7 and ne
 
 Request template: `I use UE 5.6. These source VFX assets need to be converted into MassBattle batch effects: [assets and requirements]. Please customize and deliver the batch effects for this engine version.`
 
-> Niagara and batch-authoring material retained later in this document describes the full UE 5.8 `main` branch only.
+> Preview both writes first. Use `dry_run=false` only when the proposed destination and changes are approved.
 
 I think RTS games are one of the best ways to reason about an AI society. Humans should not be trapped in every low-level action. Humans should define strategy, constraints, tradeoffs, and goals; AI and tools should turn those goals into executable tactical work. In the future, the scarce people will not be the ones who merely repeat implementation details. They will be the ones who can set direction, organize systems, judge outcomes, and take responsibility.
 
@@ -52,13 +46,60 @@ You can use it to differentiate unit presentation and balance data, or to adapt 
 Online documentation: `https://github.com/MassBattle/MassBattleEditorMCP`
 Local documentation entry: `Document/index.html` (`Document` worktree / `Document` branch)
 
+### Discover and preview a task
+
+Restart the Python server and rebuild the UE plugin together. Keep the Python modules and `massbattle_aliases.json` beside the server. This bridge talks directly to the registered MassBattle commands, including on UE 5.6 without an additional engine MCP. Check the live manifest for the arguments available in your installation.
+
+- Start with `command_search(query="bake cape and verify collision")`. Search accepts English, Chinese, command IDs and field paths. Inspect the first match, fill `missing` and check `command_describe`. Use `refresh=true` after restarting the editor.
+- Preview `Creator.BakeComposite` with `template`, `clipSource` and `flags={"dryRun":true}`. For a prepared single mesh, preview `Creator.BakeStandard` with `attPath`, `assetName`, `generatePath` and optional `configPaths`, `modes`, `screenSizes`. Inspect the planned targets and unresolved outputs. Keep the same arguments and pass `revision` from the plan for an authorized write.
+- After generation, check `data.assets` and use `Bake.Inspect` with `asset` set to the output AgentConfig or renderer. Request `requireCloth`, `requireRagdoll` or `requireQuery` as needed. Use `details=true` for clip rows and `crc=true` for texture hashes. `Bake.Validate` reports blocking failures. Pending compilation and unobserved runtime results need separate checks.
+- To add an animation, read `MeshPrep.GetAnimSets` and preview `MeshPrep.PatchAnimSets` with `asset` and `edits=[{"op":"add","set":"Default","bucket":"other","clipPath":"/Game/Anim/Swing.Swing"}]`. Supply the actual set name. Omitted buckets remain intact.
+- For bone hits, describe `Spatial.Query` and pass `bones=true`, `agent`, `boneShape` and `shape`. Check `Sim.BodyPoses` for the same agent and tick. For Blueprint pins, try `Blueprint.DescribeTraceNode` with `{"node":"TraceAgentBones","shape":"CapsuleSweep","target":"Agent"}`. Use `TraceEntity` for entity sweeps.
+- Preview `MoveBench.Run` on TestMap_MoveBenchmark. After an authorized run, retain `runId` and poll `MoveBench.Status` until `terminal=true`, including after `MoveBench.Cancel`. Check `Debugger.GetState` → `data.recovery` for resync progress and hash verification. For `Debugger.Capture`, read with `action=status` and the capture `id`. Starting one requires `action=start`, an `agent` handle and authorization.
+- `recipe_run(recipe_id="session.pause_step_resume")` previews a reviewed simulation sequence. Use `execute=true` and an explicit `world_path` only for an authorized run. A failed sequence retains completed effects.
+- Give writes a unique `request_id`. On disconnect, use `operation_status(request_id)` to check the original call. A finished invocation can still have pending asynchronous work.
+
+### Generic command bridge
+
+The registry provides the following lower-level operations.
+
+- `command_list(panel?, contains?)` — every registered command with its arguments.
+- `command_describe(command_id)` — one command's full argument contract.
+- `command_invoke(command_id, args?, flags?, request_id?, background?)` — by default run it and return `{success, ok, code, message,
+  outputs, data}`. `flags` accepts `dryRun`, `confirm` and `presentation`.
+
+For a long `Creator.BakeStandard` or `Creator.BakeComposite` call, use a fresh ID you can recover if the connection drops. For example, preview a composite bake with the following calls, substituting your actual package paths and a unique ID.
+
+```python
+command_invoke("Creator.BakeComposite", {"template": "/Game/Test/Assembly", "clipSource": "/Game/Test/ATT"},
+               flags={"dryRun": True}, request_id="cape-plan-17", background=True)
+operation_status("cape-plan-17")
+```
+
+`Pending` confirms queueing only. The game thread can stay busy, so poll only `operation_status` while waiting. It reports the latest `stage`, UTC `updatedAt` and up to 128 observed `savedPackages` (`savedPackagesTruncated` indicates more). On `Finished`, inspect `result.success`, `result.data.plan` or `result.data.assets` even for partial failures. The editor retains 64 receipts in memory. A duplicate ID is rejected while retained. A disconnect does not cancel work. If the outcome is unknown or the result was omitted, inspect the target assets and do not resubmit an uncertain write.
+
+`presentation` decides what the editor shows while the command runs, independently of `confirm`:
+`silent` suppresses dialogs, progress windows, tab/selection/focus changes and notifications (the
+command still runs and may block the game thread); `show` keeps the normal UI and then opens the
+affected panel, applies the outputs as its scope, syncs the Content Browser and shows a result
+notification; `normal` is the editor's own behaviour and the default. A command whose model lives
+in a panel refuses `silent` with `NeedsPanel` while that panel is closed. Set
+`MASSBATTLE_MCP_PRESENTATION=silent|normal|show` to give the whole server a default; a per-call
+flag wins.
+
+This is how the runtime command families (`Sim.*`, `Spatial.Query`, `Spawn.Batch`, `Damage.Apply`,
+`Debuff.List`, `Anim.*`, `Recipes.*`) and the config families (`Config.*`) reach an agent without a
+second hand-written API. The manifest is generated from the registry, so a new command appears here
+the moment it is registered. Contract: `Docs/Design/SimCommandSurface.md` and
+`Docs/Design/ConfigCommandSurface.md` in the MassBattle plugin.
+
 ## AI Skills
 
 This repository includes Codex skills under `skills/`:
 
-- `skills/massbattle-effect-mcp` (UE 5.8 `main` only): converts arbitrary source VFX into source-faithful Niagara systems that consume the MassBattleFrame Batch FX protocol.
-- `skills/massbattle-instant-damage-fx` (UE 5.8 `main` for Batch FX authoring): authors direct, agent-resolved attacks and their one-shot launch/impact Burst FX.
-- `skills/massbattle-projectile-authoring` (UE 5.8 `main` for Batch FX authoring): authors projectile-owned travel, collision, damage, lifecycle, Attached flight FX, and Burst lifecycle FX.
+- `skills/massbattle-effect-mcp` covers Batch FX compatibility checks, mesh baking, renderer setup and local mesh attachments.
+- `skills/massbattle-instant-damage-fx` covers agent-resolved attacks and one-shot Burst FX.
+- `skills/massbattle-projectile-authoring` covers projectile-owned travel, collision, damage, lifecycle and flight FX.
 - `skills/massbattle-unit-authoring`: creates and edits MassBattle units from selected assets, SkeletalMeshes, or Actor Blueprint assemblies with socket-bound weapons, then links validated direct-attack or projectile configurations into unit arrays.
 
 There is only one meaning of Niagara batch conversion in these skills:
@@ -110,7 +151,7 @@ Note: `FFxConfig.AgentBehaviorState` uses `EAgentBehaviorState`. Writable values
 | Connection / diagnostics | `massbattle_ping` | Available | Confirm that the Codex MCP server can connect to the UE editor bridge. |
 | Connection / diagnostics | `unit_get_api_status` | Available | Read Unit MCP capabilities. |
 | Connection / diagnostics | `effect_asset_get_api_status` | Available | Read generic Effect Asset MCP capabilities. |
-| Connection / diagnostics | `niagara_get_api_status` | UE 5.8 only | Read Niagara MCP capabilities. |
+| Connection / diagnostics | `batch_fx_get_api_status` | Available | List live Batch FX command schemas, missing IDs and graph limitations. |
 | Connection / diagnostics | `projectile_get_api_status` | Available | Read Projectile DataAsset CRUD, schema, and validation capabilities. |
 | Unit MCP | `unit_list` | Available | List `MassBattleAgentConfigDataAsset` unit config assets. |
 | Unit MCP | `unit_get` | Available | Read one unit config with simple/full views and default filtering. |
@@ -152,28 +193,18 @@ Note: `FFxConfig.AgentBehaviorState` uses `EAgentBehaviorState`. Writable values
 | Effect Asset MCP | `effect_asset_soft_delete` | Available | Plan a move of unreferenced assets to `_Trash`; live moves are blocked unless explicitly forced. |
 | Effect Asset MCP | `effect_duplicate_asset` | Available | Additively duplicate assets without deleting or overwriting the source. |
 | Effect Asset MCP | `effect_discard_unsaved_duplicate` | Available | Roll back only a duplicate created unsaved by this MCP session; any package already persisted to disk is rejected. |
-| Niagara MCP | `niagara_query` | UE 5.8 only | Query Niagara Systems by path or name. |
-| Niagara MCP | `niagara_read_summary` | UE 5.8 only | Read Niagara system, emitter, renderer, user parameter, and module summaries. |
-| Niagara MCP | `niagara_read_module` | UE 5.8 only | Read one Niagara module node and its pins. |
-| Niagara MCP | `niagara_read_graph` | UE 5.8 only | Read selected system/emitter script traversals with stable node GUIDs, pin IDs, directions, defaults, and explicit links. |
-| Niagara MCP | `niagara_compare_systems` | UE 5.8 only | Compare an exact duplicate or translated target with its source using source-neutral semantic fingerprints. |
-| Niagara MCP | `niagara_read_all` | UE 5.8 only | Read reflected Niagara properties and every function-call module/pin. |
-| Niagara MCP | `niagara_export_text` | UE 5.8 only | Export deterministic Niagara text. |
-| Niagara MCP | `niagara_merge_write` | UE 5.8 only | Union-write Niagara properties; does not handle deletion. |
-| Niagara MCP | `niagara_set_module_pin` | UE 5.8 only | Write one Niagara FunctionCall module input pin default; linked pins are rejected by default. |
-| Niagara MCP | `niagara_apply_graph_edit` | UE 5.8 only | Apply ordered user-DI, module insertion, stack-input, connect/disconnect, and lossless rewire operations; compile once and save only after preservation validation passes. |
-| Niagara MCP | `niagara_batch_translate` | UE 5.8 only | Preflight or execute an explicit source-first translation manifest; defaults to read-only preflight and never guesses visual edits. |
-| Niagara MCP | `niagara_set_emitter_enabled` | UE 5.8 only | Explicitly enable or disable one Niagara emitter handle. |
-| Niagara MCP | `niagara_delete` | UE 5.8 only | Explicitly delete renderers, user parameters, disable emitters, etc. |
-| Niagara MCP | `niagara_add_sprite_renderer` | UE 5.8 only | Add one configured sprite renderer to an existing emitter. |
-| Batch FX MCP | `batch_fx_read_renderer_defaults` | UE 5.8 only | Read `AMassBattleFxRenderer` Blueprint defaults inherited by newly placed actors. |
-| Batch FX MCP | `batch_fx_set_renderer_defaults` | UE 5.8 only | Set `AMassBattleFxRenderer` Blueprint defaults, including `NiagaraSystemAsset`, `NDC_BurstFx`, `SubType`, batch size, and pooling cooldown. |
+| Batch FX MCP | `batch_fx_inspect` | Read | Inspect a Niagara system. For a single use, pass `purpose="colliderBakeTemplate"` on a source or `purpose="meshAttachments"` on an output. Use `data.status` (`Pending`, `Blocked`, `Ready`), `data.blockers` and `data.nextStep` for that purpose. Recheck after compilation. If the live schema lacks `purpose`, read the corresponding `data.compatibility` field. |
+| Batch FX MCP | `batch_fx_read_renderer_defaults` | Read | Resolve an `AMassBattleFxRenderer` Blueprint or generated class and read its defaults. |
+| Batch FX MCP | `batch_fx_set_renderer_defaults` | Preview by default | Update only supplied renderer fields. Use `save_assets=false` for in-memory edits. |
+| Batch FX MCP | `batch_fx_bake_mesh` | Preview by default | Compile and save a new mesh system in an unused `/Game/` package. |
 
-For source-faithful batch translation, duplicate the exact source Niagara, prove the duplicate with `niagara_compare_systems(mode=exact)`, add only the MassBattleFrame protocol adapter, and validate again with `mode=translation`. Exact mode defaults to structural identity plus compile-error checks because an unsaved duplicate may not have entered Niagara's compile queue yet; the graph-edit barrier and translation mode enforce runtime readiness before save. A template-based recreation is a separate optional optimized artifact and must not be reported as a faithful mapping. After translation, verify renderer Blueprint defaults, use available level-editing tools to place the renderer in a test level, and route the effect through Unit or Projectile MCP. Do not hand level setup back to the user when an editor tool can perform it.
+For a new mesh system, inspect `/MassBattle/Core/Templates/NS_FxRendererTemplate` and check `data.compatibility.colliderBakeTemplate`. Preview `batch_fx_bake_mesh(output="/Game/FX/NS_Marker", mesh="/Game/FX/SM_Marker")` with optional `material` and `template`. After an authorized apply, inspect the output for `meshAttachments`. Set the renderer Blueprint's `niagara_system_path` and `mesh_attachments=true`. Check `data.saved`, then read the defaults back. The generic command IDs are `BatchFX.Inspect`, `BatchFX.ReadRenderer`, `BatchFX.ConfigureRenderer` and `ColliderFX.Bake`. For raw commands explicitly pass `flags={"dryRun":true}` to preview.
+
+The generated `data.classPath` selects `RendererClass`. The runtime can create and share a renderer by class. `SubType` is a tag. On terminal Agent contact, `ProjectileSpawn.OnHitMesh.Source` can use `Inline` from Visualize or `AttachedFx` from a single matching local attached OnBirth FX with `bLockstepNetworked=false`. See the [effect skill](skills/massbattle-effect-mcp/SKILL.md) for details. A template bake cannot establish source-faithful translation of an arbitrary Niagara graph.
 
 Direct attacks and projectiles must not both own the same damage. A normal projectile-owned attack disables the agent's hit-time damage and lets the projectile DataAsset own travel, collision, damage, and lifecycle. Validation also rejects identical enabled `OnHit.SpawnFx` and `OnRemoval.SpawnFx` arrays, because both callbacks can run in one simulation tick and otherwise emit the same explosion twice.
 
-The Python bridge uses a short 5-second connection timeout and a separate 600-second command-response timeout. The Unreal bridge also waits up to 600 seconds for game-thread work by default; launch with `-MassBattleMCPGameThreadTimeoutSeconds=N` or pass `GameThreadTimeoutSeconds` in command params to choose a value from 30 to 3600 seconds. If that limit is reached, the editor task may still finish, so read the target back before retrying.
+The Python transport allows 5 seconds to connect and 630 seconds for a reply. The editor's default game-thread timeout is 600 seconds. A queued task may finish later. Use a fresh `request_id` for each call. Check `operation_status` and read back the target to establish the outcome. Do not resubmit an uncertain write.
 
 ### Actor-to-Unit VAT Authoring
 
@@ -204,7 +235,9 @@ MassBattleTools DoAll correspondence for VAT units:
 
 The apply call runs validation before writing assets. The plan and validate calls expose these steps for review, but a normal AI command should still provide the complete spec up front.
 
-## Lossless Niagara Graph Editing (UE 5.8 `main` only)
+## Niagara graph editing reference
+
+Only use this section if the connected service advertises the listed graph operations. They are unavailable on this UE 5.6 bridge.
 
 Use `niagara_read_graph` before any graph mutation. A selector can narrow by `scope`, `emitter`, `script_usage`, `usage_id`, or `output_node_guid`; returned nodes expose stable `node_guid`, `pin_id`, `persistent_guid`, direction, type, defaults, and links. Copy the returned node `reference` object for later edits because cloned or inherited emitters can contain the same node GUID. Stack modules also return `stack_inputs` with their exact authored names, types, visibility, and editability. Event-handler and simulation-stage stacks are resolved with their non-empty `usage_id`.
 
@@ -285,7 +318,7 @@ The default style profile is `Resources/UnitManagementStyles/default.massbattle_
 It is not a runtime feature. It is authoring context for AI and MCP tools: scan roots, unit organization rules, unit authoring defaults, and batch FX templates.
 When `unit_create` does not receive `template_unit`, it reads `authoring_defaults.default_unit_template` as the default unit template. Configure that path before using default-template creation.
 
-The Batch FX template steps in this section require UE 5.8 `main`. Use this template workflow only for a new effect or an explicitly requested optimized recreation. A source-faithful Marketplace translation must duplicate the exact source instead.
+The following template workflow requires the indicated graph operations. For a new attached mesh system, use the dedicated Batch FX tools above. Preserve the original asset whenever making a variant.
 
 Recommended template flow:
 
@@ -295,7 +328,7 @@ Recommended template flow:
 4. Disable unnecessary emitters with `niagara_set_emitter_enabled` / `niagara_delete`.
 5. Write renderer, emitter data, bounds, and other UObject properties with `niagara_merge_write`.
 6. Fine-tune module input pins such as Lifetime, Scale, Spawn Count, or random ranges with `niagara_set_module_pin`.
-7. Write renderer CDO Niagara, NDC, SubType, and batch size with `batch_fx_set_renderer_defaults`.
-8. Use `unit_write` to point unit `FFxConfig` entries to the corresponding `SubType`.
+7. Preview changes to the renderer Blueprint using `batch_fx_set_renderer_defaults`. Apply after review with `dry_run=false` and read back the saved defaults.
+8. Use `unit_write` to point each `FFxConfig.RendererClass` to the returned generated class path.
 
 This pattern is similar to a code diff: templates carry most of the structure, and MCP performs small reviewable edits.
