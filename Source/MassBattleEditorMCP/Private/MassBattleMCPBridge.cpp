@@ -15,6 +15,7 @@
 #include "Mcp/MassBattleEditorCommandRegistry.h"
 #include "Mcp/MassBattleEditorOpResult.h"
 #include "Misc/CommandLine.h"
+#include "Misc/DateTime.h"
 #include "Misc/Parse.h"
 #include "Misc/ScopeLock.h"
 #include "Serialization/JsonSerializer.h"
@@ -79,16 +80,6 @@ namespace
 			Params->TryGetNumberField(Name, Value);
 		}
 		return Value;
-	}
-
-	float FloatParam(const TSharedPtr<FJsonObject>& Params, const TCHAR* Name, float DefaultValue = 0.0f)
-	{
-		double Value = DefaultValue;
-		if (Params.IsValid())
-		{
-			Params->TryGetNumberField(Name, Value);
-		}
-		return static_cast<float>(Value);
 	}
 
 	/**
@@ -158,6 +149,8 @@ namespace
 		return SerializeJson(Root);
 	}
 
+	void UpdateCommandProgress(const FString& RequestId, const FString& Stage, const FString& SavedPackage);
+
 	FString CommandInvokeJson(const FString& CommandId, const FString& ArgsJson, const FString& FlagsJson, const FString& RequestId)
 	{
 		TSharedPtr<FJsonObject> Args;
@@ -168,6 +161,13 @@ namespace
 		FMassBattleCommandContext Context;
 		Context.bRemoteRequest = true;
 		Context.OperationId = RequestId;
+		if (!RequestId.IsEmpty())
+		{
+			Context.ReportProgress = [RequestId](const FString& Stage, const FString& SavedPackage)
+			{
+				UpdateCommandProgress(RequestId, Stage, SavedPackage);
+			};
+		}
 		Context.Confirm = EMassBattleConfirmPolicy::AutoConfirm;
 		if (Flags.IsValid())
 		{
@@ -217,6 +217,23 @@ namespace
 		Root->SetBoolField(TEXT("success"), Result.bOk);
 		Root->SetStringField(TEXT("command"), CommandId);
 		if (!RequestId.IsEmpty()) Root->SetStringField(TEXT("requestId"), RequestId);
+		if (Result.bOk && Result.Data.IsValid() && (CommandId == TEXT("BatchFX.ReadRenderer") || CommandId == TEXT("BatchFX.ConfigureRenderer")))
+		{
+			// Existing renderer scripts read defaults.niagara_system and defaults.subtype.
+			const TSharedRef<FJsonObject> Defaults = MakeShared<FJsonObject>();
+			const auto AddDefault = [&](const TCHAR* Field, const TCHAR* Alias)
+			{
+				if (const TSharedPtr<FJsonValue> Value = Result.Data->TryGetField(Field)) Defaults->SetField(Alias, Value);
+			};
+			AddDefault(TEXT("system"), TEXT("niagara_system"));
+			AddDefault(TEXT("ndc"), TEXT("ndc_burst_fx"));
+			AddDefault(TEXT("subtype"), TEXT("subtype"));
+			AddDefault(TEXT("batchSize"), TEXT("render_batch_size"));
+			AddDefault(TEXT("poolingCooldown"), TEXT("pooling_cooldown"));
+			AddDefault(TEXT("meshAttachments"), TEXT("mesh_attachments"));
+			Root->SetObjectField(TEXT("defaults"), Defaults);
+			if (const TSharedPtr<FJsonValue> Saved = Result.Data->TryGetField(TEXT("saved"))) Root->SetField(TEXT("saved"), Saved);
+		}
 		return SerializeJson(Root);
 	}
 
@@ -251,12 +268,29 @@ namespace
 	{
 		FString Id;
 		FString Command;
+		FString Stage = TEXT("Queued");
+		FDateTime Updated = FDateTime::UtcNow();
+		TArray<FString> SavedPackages;
+		bool bSavedPackagesTruncated = false;
 		FString Result;
 		bool bFinished = false;
 	};
 
 	FCriticalSection ReceiptLock;
 	TArray<FCommandReceipt> Receipts;
+
+	void UpdateCommandProgress(const FString& RequestId, const FString& Stage, const FString& SavedPackage)
+	{
+		FScopeLock Lock(&ReceiptLock);
+		FCommandReceipt* Entry = Receipts.FindByPredicate([&](const FCommandReceipt& Row) { return Row.Id == RequestId; });
+		if (!Entry || Entry->bFinished) return;
+		Entry->Updated = FDateTime::UtcNow();
+		Entry->Stage = Stage;
+		if (SavedPackage.IsEmpty() || Entry->SavedPackages.Contains(SavedPackage)) return;
+		constexpr int32 MaxSavedPackages = 128;
+		if (Entry->SavedPackages.Num() < MaxSavedPackages) Entry->SavedPackages.Add(SavedPackage);
+		else Entry->bSavedPackagesTruncated = true;
+	}
 
 	FString CommandReceipt(const FString& RequestId, const FString& Command = FString())
 	{
@@ -276,21 +310,43 @@ namespace
 			Entry.Command = Command;
 			return FString();
 		}
+		// Parse and serialize potentially large finished results without blocking progress callbacks.
+		FCommandReceipt Snapshot;
+		if (Found)
+		{
+			Snapshot = *Found;
+			Found = &Snapshot;
+		}
+		Lock.Unlock();
 		TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetStringField(TEXT("requestId"), RequestId);
 		const bool bDuplicate = !Command.IsEmpty();
 		Root->SetBoolField(TEXT("success"), Found && !bDuplicate);
 		Root->SetStringField(TEXT("code"), bDuplicate ? TEXT("DuplicateRequest") : !Found ? TEXT("OutcomeUnknown") : Found->bFinished ? TEXT("Finished") : TEXT("Pending"));
-		if (Found) Root->SetStringField(TEXT("command"), Found->Command);
+		Root->SetBoolField(TEXT("safeToRetry"), false);
+		if (Found)
+		{
+			Root->SetStringField(TEXT("command"), Found->Command);
+			Root->SetStringField(TEXT("stage"), Found->Stage);
+			Root->SetStringField(TEXT("updatedAt"), Found->Updated.ToIso8601());
+			TArray<TSharedPtr<FJsonValue>> Packages;
+			for (const FString& Package : Found->SavedPackages) Packages.Add(MakeShared<FJsonValueString>(Package));
+			Root->SetArrayField(TEXT("savedPackages"), Packages);
+			Root->SetBoolField(TEXT("savedPackagesTruncated"), Found->bSavedPackagesTruncated);
+		}
 		if (bDuplicate || !Found)
 		{
-			Root->SetStringField(TEXT("error"), bDuplicate ? TEXT("Request id already used. Check operation_status.") : TEXT("No retained receipt. Inspect the target before retrying."));
+			Root->SetStringField(TEXT("error"), bDuplicate ? TEXT("Request id already used. Check operation_status.") : TEXT("No retained receipt. Do not resubmit. Inspect the target to establish the outcome."));
 		}
 		else if (Found->bFinished)
 		{
 			TSharedPtr<FJsonObject> Result;
 			if (ParseJsonObjectText(Found->Result, Result) && Result.IsValid()) Root->SetObjectField(TEXT("result"), Result);
-			else Root->SetBoolField(TEXT("resultOmitted"), true);
+			else
+			{
+				Root->SetBoolField(TEXT("resultOmitted"), true);
+				Root->SetStringField(TEXT("nextStep"), TEXT("Inspect the target assets. The result exceeded the receipt limit or could not be read."));
+			}
 		}
 		return SerializeJson(Root);
 	}
@@ -426,31 +482,110 @@ void UMassBattleMCPBridge::StopServer()
 
 FString UMassBattleMCPBridge::ExecuteCommand(const FString& CommandType, const TSharedPtr<FJsonObject>& Params)
 {
+	if (CommandType == TEXT("MCP_BatchFxReadRendererDefaults") || CommandType == TEXT("MCP_BatchFxSetRendererDefaults"))
+	{
+		// Normalize the public aliases before receipt allocation. A timeout must still be
+		// recoverable through MCP_OperationStatus using the caller's original request id.
+		if (!Params.IsValid()) return ErrorResultJson(TEXT("Expected renderer arguments."));
+		const bool bWrite = CommandType == TEXT("MCP_BatchFxSetRendererDefaults");
+		TSharedPtr<FJsonObject> Args = MakeShared<FJsonObject>();
+		TSharedPtr<FJsonObject> Invocation = MakeShared<FJsonObject>();
+		const TMap<FString, FString> Fields = {
+			{ TEXT("TargetClassPath"), TEXT("renderer") }, { TEXT("NiagaraSystemPath"), TEXT("system") },
+			{ TEXT("NdcBurstFxPath"), TEXT("ndc") }, { TEXT("SubType"), TEXT("subtype") },
+			{ TEXT("RenderBatchSize"), TEXT("batchSize") }, { TEXT("PoolingCooldown"), TEXT("poolingCooldown") },
+			{ TEXT("bMeshAttachments"), TEXT("meshAttachments") }, { TEXT("bUseMeshAttachments"), TEXT("meshAttachments") },
+			{ TEXT("bSaveAssets"), TEXT("save") }
+		};
+		for (const auto& Pair : Params->Values)
+		{
+			if (Pair.Key == TEXT("RequestId") || Pair.Key == TEXT("GameThreadTimeoutSeconds"))
+			{
+				Invocation->SetField(Pair.Key, Pair.Value);
+				continue;
+			}
+			if (Pair.Key == TEXT("FlagsJson") || Pair.Key == TEXT("bDryRun")) continue;
+			const FString* Field = Fields.Find(Pair.Key);
+			if (!Field || (!bWrite && *Field != TEXT("renderer")) || Args->HasField(*Field))
+			{
+				return ErrorResultJson(FString::Printf(TEXT("Unexpected or duplicate renderer argument '%s'."), *Pair.Key));
+			}
+			Args->SetField(*Field, Pair.Value);
+		}
+		TSharedPtr<FJsonObject> Flags;
+		if (Params->HasField(TEXT("FlagsJson")))
+		{
+			const FString Text = JsonParam(Params, TEXT("FlagsJson"), TEXT(""));
+			if (Text.IsEmpty() || !ParseJsonObjectText(Text, Flags) || !Flags.IsValid()) return ErrorResultJson(TEXT("FlagsJson must be a JSON object."));
+		}
+		else Flags = MakeShared<FJsonObject>();
+		if (const TSharedPtr<FJsonValue> DryRun = Params->TryGetField(TEXT("bDryRun")))
+		{
+			if (Flags->HasField(TEXT("dryRun"))) return ErrorResultJson(TEXT("Specify dryRun only once."));
+			Flags->SetField(TEXT("dryRun"), DryRun);
+		}
+		if (bWrite && !Flags->HasField(TEXT("dryRun")))
+		{
+			// Only the complete legacy setter explicitly supplied all defaults and a save policy.
+			const bool bLegacySet = Args->HasField(TEXT("system")) && Args->HasField(TEXT("ndc")) && Args->HasField(TEXT("subtype")) && Args->HasField(TEXT("batchSize")) && Args->HasField(TEXT("poolingCooldown")) && Args->HasTypedField<EJson::Boolean>(TEXT("save"));
+			Flags->SetBoolField(TEXT("dryRun"), !bLegacySet);
+		}
+		Invocation->SetStringField(TEXT("CommandId"), bWrite ? TEXT("BatchFX.ConfigureRenderer") : TEXT("BatchFX.ReadRenderer"));
+		Invocation->SetObjectField(TEXT("ArgsJson"), Args);
+		Invocation->SetObjectField(TEXT("FlagsJson"), Flags);
+		return ExecuteCommand(TEXT("MCP_CommandInvoke"), Invocation);
+	}
+	const bool bInvoke = CommandType == TEXT("MCP_CommandInvoke");
 	const bool bStatus = CommandType == TEXT("MCP_OperationStatus");
-	const FString RequestId = bStatus || CommandType == TEXT("MCP_CommandInvoke") ? StringParam(Params, TEXT("RequestId")) : FString();
+	const FString RequestId = bStatus || bInvoke ? StringParam(Params, TEXT("RequestId")) : FString();
+	if (Params.IsValid() && Params->HasField(TEXT("Background")) && (!bInvoke || !Params->HasTypedField<EJson::Boolean>(TEXT("Background"))))
+	{
+		return ErrorResultJson(TEXT("Background must be a boolean on MCP_CommandInvoke."));
+	}
+	const bool bBackground = bInvoke && BoolParam(Params, TEXT("Background"));
+	if ((bBackground || bStatus || !RequestId.IsEmpty()) && (RequestId.Len() > 128 || RequestId.TrimStartAndEnd().IsEmpty()))
+	{
+		return ErrorResultJson(TEXT("Supply a non-blank RequestId up to 128 characters."));
+	}
 	if (bStatus) return CommandReceipt(RequestId);
+	const FString CommandId = bInvoke ? StringParam(Params, TEXT("CommandId")) : FString();
+	if (bBackground && CommandId != TEXT("Creator.BakeStandard") && CommandId != TEXT("Creator.BakeComposite"))
+	{
+		return ErrorResultJson(TEXT("Background is only available for Creator.BakeStandard and Creator.BakeComposite."));
+	}
 	if (!RequestId.IsEmpty())
 	{
-		if (RequestId.Len() > 128) return ErrorResultJson(TEXT("RequestId exceeds 128 characters."));
-		const FString CommandId = StringParam(Params, TEXT("CommandId"));
 		if (CommandId.IsEmpty()) return ErrorResultJson(TEXT("CommandId is required."));
 		const FString Rejection = CommandReceipt(RequestId, CommandId);
 		if (!Rejection.IsEmpty()) return Rejection;
 	}
-	auto Execute = [this, CommandType, Params, RequestId]()
+	auto Execute = [WeakBridge = TWeakObjectPtr<UMassBattleMCPBridge>(this), CommandType, Params, RequestId, bBackground]()
 	{
-		FString Response = InternalExecuteCommand(CommandType, Params);
+		UMassBattleMCPBridge* Bridge = WeakBridge.Get();
+		const bool bCanRun = Bridge && Bridge->bIsRunning;
+		if (!RequestId.IsEmpty()) UpdateCommandProgress(RequestId, bCanRun ? TEXT("Invoking") : TEXT("NotStarted"), FString());
+		FString Response = bCanRun ? Bridge->InternalExecuteCommand(CommandType, Params)
+			: FString(TEXT("{\"success\":false,\"ok\":false,\"code\":\"BridgeStopped\",\"message\":\"Editor bridge stopped before execution.\"}"));
 		if (!RequestId.IsEmpty())
 		{
 			FScopeLock Lock(&ReceiptLock);
 			if (FCommandReceipt* Entry = Receipts.FindByPredicate([&](const FCommandReceipt& Row) { return Row.Id == RequestId; }))
 			{
 				Entry->bFinished = true;
-				if (Response.Len() <= 131072) Entry->Result = Response;
+				Entry->Updated = FDateTime::UtcNow();
+				const int32 MaxResultLength = bBackground ? 1048576 : 131072;
+				if (Response.Len() <= MaxResultLength) Entry->Result = Response;
 			}
 		}
 		return Response;
 	};
+	if (bBackground)
+	{
+		// The listener is serial. Hand the caller a receipt before it polls the socket again.
+		const FString Accepted = CommandReceipt(RequestId);
+		AsyncTask(ENamedThreads::GameThread, [Execute = MoveTemp(Execute)]() { Execute(); });
+		return Accepted;
+	}
 	if (IsInGameThread()) return Execute();
 
 	TPromise<FString> Promise;
@@ -470,8 +605,9 @@ FString UMassBattleMCPBridge::ExecuteCommand(const FString& CommandType, const T
 	Timeout->SetBoolField(TEXT("success"), false);
 	Timeout->SetStringField(TEXT("code"), TEXT("OutcomeUnknown"));
 	if (!RequestId.IsEmpty()) Timeout->SetStringField(TEXT("requestId"), RequestId);
+	Timeout->SetBoolField(TEXT("safeToRetry"), false);
 	Timeout->SetStringField(TEXT("error"), FString::Printf(
-		TEXT("Timed out after %.0f seconds executing command on the game thread: %s. The queued editor task may still complete; read back the target before retrying."),
+		TEXT("Timed out after %.0f seconds executing command on the game thread: %s. The queued editor task may still complete. Check operation_status and inspect the target. Do not resubmit."),
 		TimeoutSeconds,
 		*CommandType));
 	return SerializeJson(Timeout);
@@ -540,9 +676,20 @@ FString UMassBattleMCPBridge::InternalExecuteCommand(const FString& CommandType,
 	if (CommandType == TEXT("MCP_EffectAssetSoftDelete")) { return UMassBattleEffectAssetMCPApi::MCP_EffectAssetSoftDelete(StringParam(Params, TEXT("AssetPath")), JsonParam(Params, TEXT("OptionsJson"))); }
 	if (CommandType == TEXT("MCP_EffectDuplicateAsset")) { return UMassBattleEffectAssetMCPApi::MCP_EffectDuplicateAsset(StringParam(Params, TEXT("SourceAssetPath")), StringParam(Params, TEXT("NewAssetName")), StringParam(Params, TEXT("PackagePath")), BoolParam(Params, TEXT("bSaveAssets"))); }
 	if (CommandType == TEXT("MCP_EffectDiscardUnsavedDuplicate")) { return UMassBattleEffectAssetMCPApi::MCP_EffectDiscardUnsavedDuplicate(StringParam(Params, TEXT("AssetPath"))); }
+	if (CommandType == TEXT("MCP_BatchFxGetApiStatus"))
+	{
+		TSharedPtr<FJsonObject> Status;
+		if (!ParseJsonObjectText(UMassBattleEffectAssetMCPApi::MCP_EffectAssetGetApiStatus(), Status) || !Status.IsValid()) return ErrorJson(TEXT("Effect asset status unavailable."));
+		return SerializeJson(Status->GetObjectField(TEXT("batch_fx")));
+	}
 	if (CommandType.StartsWith(TEXT("MCP_Niagara")) || CommandType.StartsWith(TEXT("MCP_BatchFx")))
 	{
-		return ErrorJson(TEXT("UE 5.6 does not expose Niagara MCP or Batch FX MCP because the required Niagara editor APIs are unavailable. Use the UE 5.8 main branch, or contact QQ 3440602831 for paid customization."));
+		TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
+		Result->SetBoolField(TEXT("success"), false);
+		Result->SetStringField(TEXT("code"), TEXT("UnsupportedOperation"));
+		Result->SetStringField(TEXT("command"), CommandType);
+		Result->SetStringField(TEXT("error"), FString::Printf(TEXT("This editor bridge does not implement %s. Check MCP_BatchFxGetApiStatus for registered inspection, renderer and mesh bake operations. Arbitrary Niagara graph editing is unavailable."), *CommandType));
+		return SerializeJson(Result);
 	}
 
 	if (CommandType == TEXT("MCP_DuplicateClassAsset")) { return UMassBattleEditorMCPApi::MCP_DuplicateClassAsset(StringParam(Params, TEXT("SourceClassPath")), StringParam(Params, TEXT("NewClassName")), StringParam(Params, TEXT("PackagePath"))); }

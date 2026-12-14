@@ -22,7 +22,8 @@ _READ = set("get list describe query validate preview inspect plan status find c
 _WRITE = set("set increase decrease save delete create apply clear remove add patch duplicate bake generate".split())
 _CONTEXT = set("agent unit config projectile loot sim live panel current creator".split())
 _ACTIONS = (_READ - {"status"}) | {"set", "increase", "decrease"}
-_READ_IDS = {"Blueprint.Graph", "Blueprint.Skeleton", "Sim.Status", "Config.Intents", "ATT.Probe",
+_READ_IDS = {"Blueprint.Graph", "Blueprint.Skeleton", "Blueprint.DescribeTraceNode", "Sim.Status", "Config.Intents", "ATT.Probe", "BatchFX.Inspect",
+             "Bake.Inspect", "Bake.Validate", "MoveBench.Status", "Sim.BodyPoses",
              "Creator.PlanGenerate", "Recipes.Validate", "Spatial.Query", "Recipes.List"}
 # A plan can be the object of a write (unit_apply_plan). Only reviewed tools may
 # be called from a read search, including previews that never modify assets.
@@ -38,7 +39,122 @@ _READ_TOOLS = {
     "editor_inspect_actor_assembly", "editor_inspect_vat_animation", "editor_plan_create_vat_unit_from_actor",
     "editor_plan_organize_unit_assets",
     "effect_asset_get_api_status", "effect_asset_query", "effect_asset_read_summary",
+    "batch_fx_get_api_status", "batch_fx_inspect", "batch_fx_read_renderer_defaults",
 }
+
+
+_BATCH_COMMAND = {
+    "batch_fx_inspect": "BatchFX.Inspect",
+    "batch_fx_read_renderer_defaults": "BatchFX.ReadRenderer",
+    "batch_fx_set_renderer_defaults": "BatchFX.ConfigureRenderer",
+    "batch_fx_bake_mesh": "ColliderFX.Bake",
+}
+_PREVIEW_FIRST = {"Creator.BakeStandard", "Creator.BakeComposite", "MeshPrep.PatchAnimSets", "MoveBench.Run"}
+
+
+def _routes(terms):
+    """Return domain hints only. A hint never adds a tool to the live catalog."""
+    cloth = bool(terms & {"cloth", "cape", "garment"})
+    if (terms & {"blueprint", "pin", "node"} and terms & {"trace", "sweep", "collision"}
+            or {"trace", "entity"} <= terms or {"trace", "agent", "bone"} <= terms):
+        return ["Blueprint.DescribeTraceNode"]
+    if "capture" in terms and terms & {"debugger", "agent", "status", "start", "stop", "cancel"}:
+        return ["Debugger.Capture"]
+    if {"mesh", "attachment"} <= terms or {"batch", "fx"} <= terms and "template" in terms:
+        return ["BatchFX.Inspect", "batch_fx_get_api_status"]
+    if ("bench" in terms or terms & {"benchmark", "performance"}
+            or terms in ({"pbd"}, {"physics"}, {"pie"})):
+        if terms & {"stop", "cancel"}:
+            return ["MoveBench.Cancel", "MoveBench.Status"]
+        if terms & {"status", "progress"}:
+            return ["MoveBench.Status"]
+        return ["MoveBench.Run", "MoveBench.Status"]
+    # "Resume" also describes unpausing a simulation. Require network context for recovery.
+    if (terms & {"resync", "resynchronization"}
+            or terms & {"network", "net"} and terms & {"resume", "recover", "recovery", "reconnect"}):
+        return ["Debugger.GetState"]
+    if terms & {"job", "task", "request", "operation"} and terms & {"progress", "status"}:
+        return ["operation_status"]
+    if terms & {"bone", "skeletal", "body"} and not terms & {"asset", "product", "bake", "binding", "cloth", "cape"}:
+        if "pose" in terms:
+            return ["Sim.BodyPoses", "Spatial.Query"]
+        if terms & {"trace", "hit", "collision", "detection"}:
+            return ["Spatial.Query", "Sim.BodyPoses"]
+    if terms & {"clip", "animset", "others"} and terms & {"add", "increase", "patch", "reorder", "rename",
+                                                         "duplicate", "remove", "replace", "incremental"}:
+        return ["MeshPrep.PatchAnimSets", "MeshPrep.GetAnimSets"]
+    if "product" in terms or terms & {"binding", "crc", "xyz"} or (
+            terms & {"verify", "validate", "get", "inspect", "query"} and (cloth or terms & {"ragdoll", "bake"})):
+        if "bake" not in terms or not cloth or terms & {"binding", "product", "crc", "xyz"}:
+            if terms & {"verify", "validate"}:
+                return ["Bake.Validate", "Bake.Inspect"]
+            return ["Bake.Inspect", "Bake.Validate"]
+    if "bake" in terms or "preflight" in terms:
+        if terms & {"composite", "assembly"} or cloth and "att" not in terms:
+            return ["Creator.BakeComposite", "Bake.Inspect"]
+        if terms & {"att", "standard", "headless", "mesh"}:
+            return ["Creator.BakeStandard", "Bake.Inspect"]
+    return []
+
+
+def _hints(hit, terms, commands, routes):
+    key = hit["id"]
+    call = hit.get("call", {})
+    if key == "Debugger.Capture" and call.get("tool") == "command_describe":
+        if "start" in terms:
+            hit["hint"] = "Starting capture modifies debugger state. Supply action=start and agent=Index:Serial after authorization."
+        elif terms & {"cancel", "stop"}:
+            hit["hint"] = "Use action=cancel with the exact id returned by the authorized capture."
+    if call.get("tool") != "command_invoke" or key not in commands:
+        return
+    fields = {arg["name"] for arg in commands[key].get("args", [])}
+    cloth = bool(terms & {"cloth", "cape", "garment"})
+    if key == "Blueprint.DescribeTraceNode":
+        node = "TraceAgentBones" if terms & {"bone", "skeletal"} else "TraceEntity"
+        options = {"node": node}
+        if "sweep" in terms:
+            if "capsule" in terms:
+                options["shape"] = "CapsuleSweep"
+            elif "box" in terms:
+                options["shape"] = "BoxSweep"
+        if not terms & {"projectile", "loot", "obstacle"}:
+            options["target"] = "Agent"
+        call["args"] = {name: value for name, value in options.items() if name in fields}
+        hit["missing"] = [name for name in hit["missing"] if name not in call["args"]]
+    if key == "Debugger.Capture":
+        call["args"]["action"] = "status"
+        hit["missing"] = [name for name in hit["missing"] if name != "action"]
+        if "id" in fields and "id" not in hit["missing"]:
+            hit["missing"].append("id")
+    if key in ("Bake.Inspect", "Bake.Validate"):
+        bone_query = bool(terms & {"bone", "skeletal"} and terms & {"query", "trace", "hit"})
+        for name, wanted in (("requireCloth", cloth), ("requireQuery", bone_query),
+                             ("requireRagdoll", "ragdoll" in terms), ("crc", "crc" in terms),
+                             ("details", bool(terms & {"details", "clip", "animset", "combination"}))):
+            if wanted and name in fields:
+                call["args"][name] = True
+    if key in ("Creator.BakeStandard", "Creator.BakeComposite"):
+        if key == "Creator.BakeStandard" and "att" in terms and "attPath" in fields:
+            hit["missing"] = list(dict.fromkeys([*hit["missing"], "attPath"]))
+        if "Bake.Inspect" in commands:
+            follow = commands["Bake.Inspect"]
+            extra = {"requireCloth": True} if cloth and any(
+                arg["name"] == "requireCloth" for arg in follow.get("args", [])) else {}
+            hit["followUp"] = {"after": "successful generation", "missing": ["asset"],
+                               "source": "AgentConfig or renderer from outputs",
+                               "call": {"tool": "command_invoke", "command_id": "Bake.Inspect", "args": extra}}
+    if key == "Spatial.Query" and key in routes and "bones" in fields:
+        call["args"]["bones"] = True
+        hit["missing"] = list(dict.fromkeys([*hit["missing"], "agent", "boneShape"]))
+    if key == "BatchFX.Inspect" and key in routes:
+        purpose = "colliderBakeTemplate" if "template" in terms else "meshAttachments"
+        if "purpose" in fields:
+            call["args"]["purpose"] = purpose
+        else:
+            hit["hint"] = "This editor returns the whole matrix. Read data.compatibility." + purpose
+    if key == "MoveBench.Run" and "MoveBench.Status" in commands:
+        hit["followUp"] = {"after": "authorized run", "call": {"tool": "command_describe",
+                                                              "command_id": "MoveBench.Status"}}
 
 
 def _words(value):
@@ -76,6 +192,8 @@ class Catalog:
         for tool in tools:
             if tool.name.startswith("command_") or tool.name == "recipe_run":
                 continue
+            if tool.name in _BATCH_COMMAND and _BATCH_COMMAND[tool.name] not in self.commands:
+                continue
             schema = tool.inputSchema
             args = [{"name": name, "required": name in schema.get("required", [])}
                     for name in schema.get("properties", {})]
@@ -101,6 +219,13 @@ class Catalog:
         phrase = _normal(query)
         terms = set(phrase.split())
         identifiers = set(re.findall(r"[a-z0-9]+(?:[._][a-z0-9]+)+", raw))
+        routes = _routes(terms) if not identifiers else []
+        if "Spatial.Query" in routes and not any(
+                arg["name"] == "bones" for arg in self.commands.get("Spatial.Query", {}).get("args", [])):
+            routes.remove("Spatial.Query")
+        focused_route = bool(routes and (routes[0] in {"Spatial.Query", "Sim.BodyPoses", "Debugger.GetState",
+                                                      "Blueprint.DescribeTraceNode", "Debugger.Capture"}
+                                        or routes[0].startswith("MoveBench.") and terms & {"benchmark", "bench"}))
         # Questions about existing values should read the asset. Keep a bare field path
         # as a schema lookup, and give explicit no-write language precedence over verbs.
         value_request = bool(terms & {"current", "get", "query"}) or bool(_QUESTION.search(raw))
@@ -126,14 +251,20 @@ class Catalog:
                 continue
             direct_alias = raw in (s.casefold() for s in primary)
             readable = kind in ("recipe", "intent") or (not row.get("destructive") and _readable(key, kind == "tool"))
-            if read and not readable and not exact:
+            if key == "Debugger.Capture":
+                readable = not terms & {"start", "stop", "cancel"} and any(arg["name"] == "action" for arg in args)
+            routed = key in routes
+            preview = routed and key in _PREVIEW_FIRST and row.get("supportsDryRun") and mode == "auto"
+            if read and not readable and not exact and not preview:
+                continue
+            if routes and not routed and not exact and (focused_route or not readable):
                 continue
             # Adding samples edits an existing option. Only suggest creating another
             # option when the request explicitly names that operation.
             if key == "MeshPrep.Loco.AddItem" and not exact:
                 if not terms & {"add", "create", "new"} or not terms & {"variant", "option", "item"}:
                     continue
-            if not exact and not direct_alias and not path:
+            if not routed and not exact and not direct_alias and not path:
                 if context_only or unspecified_read:
                     continue
                 # A class, panel or target hint alone cannot support a hit on a specific task.
@@ -145,7 +276,7 @@ class Catalog:
             core = topics & words
             secondary = (topics - core) & arg_names
             weak = (topics - core - secondary) & details
-            if not exact and not direct_alias and not path and not (core or secondary or weak):
+            if not routed and not exact and not direct_alias and not path and not (core or secondary or weak):
                 continue
             score = 16 * len(core) + 6 * len(secondary) + 2 * len(weak)
             score += 8 * len(focus & words) + 8 * len(topics & primary_words)
@@ -182,11 +313,13 @@ class Catalog:
                             (raw == v.casefold() or (phrase and v.isascii() and phrase == _normal(v)))), None)
             if matched:
                 score += 80 if direct_alias else 70
+            if routed:
+                score += 500 - routes.index(key) * 200
             if exact or path:
                 score += 1000 if exact else 600
             if score <= 0:
                 continue
-            reason = path or matched or ", ".join(sorted(core | secondary | weak))
+            reason = path or matched or ", ".join(sorted(core | secondary | weak)) or "Task matches the registered command family"
             hit = {"kind": kind, "id": key, "reason": reason, "summary": summary[:200]}
             if kind == "intent":
                 hit["fields"] = paths[:8]
@@ -212,6 +345,8 @@ class Catalog:
                                   if arg.get("required") and arg["name"] not in inputs]
                 hit["effect"] = "preview" if name == "Config.ApplyPatch" else "read"
             elif kind == "recipe":
+                if "Recipes.List" not in self.commands:
+                    continue
                 hit["call"] = {"tool": "command_invoke", "command_id": "Recipes.List", "args": {"id": key}}
                 hit["missing"] = []
                 runnable = (key in REVIEWED and " ".join(s["command"] for s in row["steps"]) == REVIEWED[key]
@@ -231,6 +366,9 @@ class Catalog:
                         hit["clarify"] = "Confirm the write and its destination before using this tool."
                     else:
                         hit["call"] = {"tool": key}
+                        if key in ("batch_fx_set_renderer_defaults", "batch_fx_bake_mesh"):
+                            hit["call"]["dry_run"] = True
+                            hit["effect"] = "preview"
                 else:
                     hit["call"] = {"tool": "command_invoke", "command_id": key, "args": {}}
                     hit["requiresPanels"] = row.get("requiredPanels") or (
@@ -239,7 +377,8 @@ class Catalog:
                     hit["supportsDryRun"] = row.get("supportsDryRun", False)
                     if key.startswith("MeshPrep.Loco2D.") and key != "MeshPrep.Loco2D.List":
                         hit["missing"] = list(dict.fromkeys([*hit["missing"], "set", "item"]))
-                    if not readable and read:
+                    if not readable and (key == "Debugger.Capture" or (read and not preview) or (key in _PREVIEW_FIRST and not hit["supportsDryRun"])
+                                         or key == "MoveBench.Cancel" and not (write or exact)):
                         hit["call"] = {"tool": "command_describe", "command_id": key}
                         hit["missing"] = []
                         hit["effect"] = "read"
@@ -249,6 +388,7 @@ class Catalog:
                     elif not readable and (not (write or exact) or (not focus and phrase == "bake")):
                         hit["call"] = {"tool": "command_describe", "command_id": key}
                         hit["missing"] = []
+            _hints(hit, terms, self.commands, routes)
             results.append((score, hit))
         results.sort(key=lambda item: (-item[0], item[1]["id"]))
         output = {"success": True, "matches": [item[1] for item in results[:limit]], "total": len(results)}
@@ -257,6 +397,8 @@ class Catalog:
                                  else "Live draft, source mesh or assembly template?")
         if not results and unspecified_read:
             output["clarify"] = "What do you want to inspect? Name an asset, field, command or runtime state."
+        elif not results and focused_route:
+            output["hint"] = "The requested capability is unavailable in this mode or registry. Check command_list and refresh=true."
         elif not results:
             output["hint"] = "Try a command id, a field path, fewer words or refresh=true."
         return output
