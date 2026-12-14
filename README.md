@@ -52,6 +52,39 @@ You can use it to differentiate unit presentation and balance data, or to adapt 
 Online documentation: `https://github.com/MassBattle/MassBattleEditorMCP`
 Local documentation entry: `Document/index.html` (`Document` worktree / `Document` branch)
 
+### Finding and running editor commands
+
+Use a MassBattle build that exposes `FMassBattleEditorCommandRegistry::DescribeJson` and presentation modes. Rebuild the UE plugin and restart the Python server together. Keep the Python modules and `massbattle_aliases.json` alongside the server.
+
+- Start with `command_search(query="read move speed", target="AgentConfig", mode="read")`. English and Chinese queries return ranked candidates, reasons, missing inputs and suggested calls. Resolve ambiguity before acting. Use `refresh=true` after restarting the editor.
+- Use `recipe_run(recipe_id="session.pause_step_resume")` to preview a reviewed recipe. To run it, pass `execute=true` and the intended `world_path` from `Sim.Status`. On failure, inspect completed effects before retrying. Completed steps are retained.
+- Give each write a unique `request_id`. If the outcome is unknown, use `operation_status(request_id)` before retrying. The editor retains 64 recent receipts in memory. A finished invocation may still have asynchronous work pending. Read back the target if the result is missing.
+
+### Generic command bridge
+
+Besides the hand-written unit/projectile/effect tools, the bridge exposes the live MassBattle
+editor command registry as three MCP tools:
+
+- `command_list(panel?, contains?)` — every registered command with its arguments.
+- `command_describe(command_id)` — one command's full argument contract.
+- `command_invoke(command_id, args?, flags?, request_id?)` — run it and return `{success, ok, code, message,
+  outputs, data}`. `flags` accepts `dryRun`, `confirm` and `presentation`.
+
+`presentation` decides what the editor shows while the command runs, independently of `confirm`:
+`silent` suppresses dialogs, progress windows, tab/selection/focus changes and notifications (the
+command still runs and may block the game thread); `show` keeps the normal UI and then opens the
+affected panel, applies the outputs as its scope, syncs the Content Browser and shows a result
+notification; `normal` is the editor's own behaviour and the default. A command whose model lives
+in a panel refuses `silent` with `NeedsPanel` while that panel is closed. Set
+`MASSBATTLE_MCP_PRESENTATION=silent|normal|show` to give the whole server a default; a per-call
+flag wins.
+
+This is how the runtime command families (`Sim.*`, `Spatial.Query`, `Spawn.Batch`, `Damage.Apply`,
+`Debuff.List`, `Anim.*`, `Recipes.*`) and the config families (`Config.*`) reach an agent without a
+second hand-written API. The manifest is generated from the registry, so a new command appears here
+the moment it is registered. Contract: `Docs/Design/SimCommandSurface.md` and
+`Docs/Design/ConfigCommandSurface.md` in the MassBattle plugin.
+
 ## AI Skills
 
 This repository includes Codex skills under `skills/`:

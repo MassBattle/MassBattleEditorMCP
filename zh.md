@@ -103,6 +103,26 @@ MassBattleEditorMCP 的 Codex 入口由两层组成：
 
 单位制作的默认 AI 入口应对应官方 `/MassBattle/Core/MassBattleTools` 的 DoAll 按钮：一次 apply 调用完成 mesh、material、VAT texture、renderer、unit config 的创建或刷新。非 selection 入口要求完整 canonical 输入，并会在写任何资产前先 validate；缺字段、旧别名、静态兜底或未覆盖旧生成 mesh 都直接失败。plan/validate 工具保留给诊断和 dry-run，不是正常制作流程的必经步骤。
 
+### 从任务找到命令
+
+需要支持 `FMassBattleEditorCommandRegistry::DescribeJson` 和呈现模式的 MassBattle 版本。重新构建插件后重启 Python 服务，保留同目录下的 Python 模块和 `massbattle_aliases.json`。
+
+- 用 `command_search(query="看看兵种跑多快", target="AgentConfig", mode="read")` 查找工具。支持中英文。先看匹配理由、缺失参数和建议调用，消除歧义后再执行。编辑器重启后可传 `refresh=true`。
+- 用 `recipe_run(recipe_id="session.pause_step_resume")` 预览配方。执行时传入 `execute=true` 和从 `Sim.Status` 确认的 `world_path`。失败时已执行步骤不会回滚，先检查副作用。
+- 每次写入指定唯一的 `request_id`。结果未知时先查 `operation_status(request_id)`。编辑器在内存中保留最近 64 条回执。调用返回后异步工作可能仍在进行，回执缺失时先回读目标。
+
+### 通用命令桥
+
+除手写的单位 / 弹丸 / 特效工具外，bridge 还把 MassBattle 编辑器命令注册表暴露成三个 MCP 工具：
+
+- `command_list(panel?, contains?)`：列出全部命令及参数。
+- `command_describe(command_id)`：单条命令的完整参数契约。
+- `command_invoke(command_id, args?, flags?, request_id?)`：执行命令并返回 `{success, ok, code, message, outputs, data}`；`flags` 支持 `dryRun`、`confirm` 与 `presentation`。
+
+`presentation` 决定命令执行时编辑器"看得见什么"，与 `confirm` 正交：`silent` 抑制弹窗、进度窗、页签/选中/焦点变化与通知（命令照常执行，仍可能阻塞游戏线程）；`show` 保持正常 UI，并在结束后打开受影响的面板、把输出作为面板作用域、同步 Content Browser、弹一条结果通知；`normal` 是编辑器原本的行为，也是默认值。模型住在面板里的命令在面板关闭时对 `silent` 返回 `NeedsPanel`。整台 server 的默认值可用环境变量 `MASSBATTLE_MCP_PRESENTATION=silent|normal|show` 设置，逐次调用的 `presentation` 覆盖它。
+
+运行时命令族（`Sim.*`、`Spatial.Query`、`Spawn.Batch`、`Damage.Apply`、`Debuff.List`、`Anim.*`、`Recipes.*`）与配置命令族（`Config.*`）因此不需要第二套手写 API；注册表新增命令后这里立即出现。契约见 MassBattle 插件的 `Docs/Design/SimCommandSurface.md` 与 `Docs/Design/ConfigCommandSurface.md`。
+
 注意：`FFxConfig.AgentBehaviorState` 使用的是 `EAgentBehaviorState`，可写值包括 `None`、`Appearing`、`Sleeping`、`Patrolling`、`Attacking`、`Hit`、`Dying`。受击 FX 应写 `Hit`，不要把运行时 flag 名 `BeingHit` 写进这个字段。
 
 ## MCP 功能清单
@@ -114,6 +134,12 @@ MassBattleEditorMCP 的 Codex 入口由两层组成：
 | 连接与诊断 | `effect_asset_get_api_status` | 可用 | 读取通用 Effect Asset MCP 能力表。 |
 | 连接与诊断 | `niagara_get_api_status` | 仅 UE 5.8 | 读取 Niagara MCP 能力表。 |
 | 连接与诊断 | `projectile_get_api_status` | 可用 | 读取 Projectile DataAsset 的 CRUD、Schema 与验证能力。 |
+| 通用命令桥 | `command_search` | 可用 | 按中英文意图、命令名和字段查找工具。 |
+| 通用命令桥 | `recipe_run` | 可用 | 预览或执行已审核的仿真配方。 |
+| 通用命令桥 | `operation_status` | 可用 | 按请求 ID 查询调用回执。 |
+| 通用命令桥 | `command_list` | 可用 | 列出 MassBattle 编辑器命令注册表（含 `Sim.*` / `Config.*`）及参数。 |
+| 通用命令桥 | `command_describe` | 可用 | 读取单条命令的完整参数契约。 |
+| 通用命令桥 | `command_invoke` | 可用 | 执行命令并返回 `{success, ok, code, message, outputs, data}`；支持 dry-run、confirm 与 presentation（silent / normal / show）。 |
 | Unit MCP | `unit_list` | 可用 | 列出 `MassBattleAgentConfigDataAsset` 单位配置资产。 |
 | Unit MCP | `unit_get` | 可用 | 读取一个单位配置，支持 simple/full 视图和默认过滤。 |
 | Unit MCP | `unit_get_schema` | 可用 | 读取单位可编辑字段、类型、角色和 tooltip。 |

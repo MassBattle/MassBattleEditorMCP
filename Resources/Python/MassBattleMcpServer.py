@@ -1,13 +1,17 @@
 import asyncio
 import json
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, Optional
+from uuid import uuid4
 
 from mcp.server.fastmcp import FastMCP
 
 from mcp_config import COMMAND_TIMEOUT, CONNECT_TIMEOUT, UNREAL_HOST, UNREAL_PORT
+from massbattle_discovery import Discovery
+from massbattle_workflows import run_recipe
 
 try:
     if hasattr(sys.stdout, "reconfigure"):
@@ -21,6 +25,11 @@ logging.basicConfig(
     handlers=[logging.FileHandler("massbattle_mcp_server.log")],
 )
 logger = logging.getLogger("MassBattleMcpServer")
+
+# Optional server-wide presentation default: silent keeps commands out of the user's editor,
+# show makes them reveal panels and assets, normal is the editor's own behaviour. A per-call
+# presentation flag always wins.
+_DEFAULT_PRESENTATION = os.environ.get("MASSBATTLE_MCP_PRESENTATION", "").strip().lower() or None
 
 
 def _json_arg(value: Any, default: str = "{}") -> str:
@@ -63,6 +72,7 @@ class UnrealConnection:
         except Exception as exc:
             return {
                 "success": False,
+                "code": "NotSent",
                 "error": f"Could not connect to MassBattleEditorMCP bridge at {UNREAL_HOST}:{UNREAL_PORT}: {exc}",
             }
 
@@ -85,11 +95,12 @@ class UnrealConnection:
 
             payload = b"".join(chunks).decode("utf-8")
             if not payload:
-                return {"success": False, "error": "Empty response from Unreal MassBattleEditorMCP bridge."}
+                return {"success": False, "code": "OutcomeUnknown", "error": "Empty response. Check the target before retrying."}
             return json.loads(payload)
         except Exception as exc:
             logger.exception("MassBattle MCP command failed: %s", command)
-            return {"success": False, "error": str(exc), "command": command}
+            return {"success": False, "code": "OutcomeUnknown", "error": str(exc) or type(exc).__name__,
+                    "command": command, "recovery": "The editor may still finish. Do not retry until the outcome is known."}
         finally:
             writer.close()
             try:
@@ -115,6 +126,8 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
 
 mcp = FastMCP("MassBattleEditorMCP", lifespan=server_lifespan)
+_discovery = Discovery()
+_recipe_lock = asyncio.Lock()
 
 
 def _unavailable_on_legacy_engine():
@@ -130,6 +143,110 @@ def _unavailable_on_legacy_engine():
 async def massbattle_ping() -> Dict[str, Any]:
     """Check whether the Unreal MassBattleEditorMCP bridge is reachable."""
     return await get_connection().send_command("ping")
+
+
+@mcp.tool()
+async def command_list(panel: str = "", contains: str = "") -> Dict[str, Any]:
+    """List every MassBattle editor command with its arguments (the live command registry manifest).
+
+    Prefer command_search for task discovery. Use this full manifest to enumerate Config.* (config asset read/write and
+    the intent catalog), Sim.* (session, entity reads), Spatial.Query, Spawn.Batch, Damage.Apply,
+    Debuff.List, Anim.* (montage/aim/look), Recipes.* (executable recipes), plus the authoring
+    families. Filter by panel (e.g. Sim, Spatial, Anim) or a substring of the id/summary. The
+    returned args carry name/type/required/default/doc; the contract lives in
+    Docs/Design/SimCommandSurface.md and Docs/Design/ConfigCommandSurface.md.
+    """
+    options: Dict[str, Any] = {}
+    if panel:
+        options["panel"] = panel
+    if contains:
+        options["contains"] = contains
+    return await get_connection().send_command("MCP_CommandList", {"OptionsJson": json.dumps(options)})
+
+
+@mcp.tool()
+async def command_describe(command_id: str) -> Dict[str, Any]:
+    """Describe one MassBattle editor command by id, exactly as command_list reports it."""
+    return await get_connection().send_command("MCP_CommandDescribe", {"CommandId": command_id})
+
+
+@mcp.tool()
+async def command_invoke(command_id: str, args: Any = None, flags: Any = None, request_id: str = "") -> Dict[str, Any]:
+    """Invoke one MassBattle editor command and return its structured result.
+
+    args is the command's JSON object (see command_describe). flags is an optional JSON object:
+    {"dryRun": true} plans without writing; {"confirm": "auto"|"reject"|"interactive"} answers
+    dialogs (default auto); {"presentation": "silent"|"normal"|"show"} decides what the editor
+    shows while the command runs. silent suppresses dialogs, progress windows, tab/selection/focus
+    changes (the command may still block the game thread; it does not become asynchronous); show
+    keeps the normal UI and then reveals the affected panel and assets; normal is the default.
+    The response mirrors FMassBattleOpResult: success, ok, code, message, outputs and data. Branch
+    on code, not message. Sim.Step is asynchronous: poll the same valid world until stepPending
+    is false, userPaused is true and tick >= targetTick. Use a fresh request_id (auto-generated
+    by default) for operation_status if the connection drops. Never blindly retry an unknown write.
+    """
+    request_id = request_id or uuid4().hex
+    if not request_id.strip() or len(request_id) > 128:
+        return {"success": False, "code": "InvalidArgs", "error": "Use a non-blank request_id up to 128 characters."}
+    if _DEFAULT_PRESENTATION:
+        if flags is None:
+            flags = {"presentation": _DEFAULT_PRESENTATION}
+        elif isinstance(flags, dict):
+            flags = dict(flags)
+            flags.setdefault("presentation", _DEFAULT_PRESENTATION)
+        elif isinstance(flags, str) and flags.strip():
+            try:
+                parsed = json.loads(flags)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                parsed.setdefault("presentation", _DEFAULT_PRESENTATION)
+                flags = parsed
+    result = await get_connection().send_command(
+        "MCP_CommandInvoke",
+        {"CommandId": command_id, "ArgsJson": _json_arg(args), "FlagsJson": _json_arg(flags), "RequestId": request_id},
+    )
+    result.setdefault("requestId", request_id)
+    return result
+
+
+@mcp.tool()
+async def operation_status(request_id: str) -> Dict[str, Any]:
+    """Check a command_invoke receipt without re-executing it. Finished means invocation returned:
+    inspect result.success and any async state. The editor keeps 64 recent receipts in memory.
+    After eviction, restart or resultOmitted, inspect the target before considering a retry.
+    """
+    return await get_connection().send_command("MCP_OperationStatus", {"RequestId": request_id})
+
+
+@mcp.tool()
+async def command_search(query: str, target: str = "", limit: int = 5, mode: str = "auto",
+                         refresh: bool = False) -> Dict[str, Any]:
+    """Start here for MassBattle tasks. Search by natural language (English or Chinese), command id
+    or field path, e.g. 'move speed', 'Move.XY.MoveSpeed', 'render band'. Optionally supply target
+    (AgentConfig, Projectile, Loot, Creator, etc.) and mode auto/read/write. Returns ranked live
+    commands, configuration intents, workflows and dedicated MCP tools. No changes are applied.
+    Fill missing inputs in the suggested call and consult command_describe before writing.
+    Limit 1..10. Refresh after editor changes or wait up to 60 seconds for catalog expiry.
+    """
+    return await _discovery.search(command_list, command_invoke, mcp.list_tools,
+                                   query, target, limit, mode, refresh)
+
+
+@mcp.tool()
+async def recipe_run(recipe_id: str, params: Optional[Dict[str, Any]] = None, world_path: str = "",
+                     execute: bool = False, timeout_seconds: float = 60) -> Dict[str, Any]:
+    """Preview a reviewed simulation recipe from Recipes.List. Set execute=true only to change a
+    live game world. Supply world_path from Sim.Status to pin the target. Runs silent, waits for steps,
+    binds entity handles and checks assertions. Stops on first failure without rollback. The response
+    includes effects and up to ten entries per array per step. Deadline is 0..600 seconds exclusive of 0.
+    """
+    if execute and _recipe_lock.locked():
+        return {"success": False, "code": "RecipeBusy", "error": "Another simulation recipe is active."}
+    if execute:
+        async with _recipe_lock:
+            return await run_recipe(command_invoke, recipe_id, params or {}, world_path, True, timeout_seconds)
+    return await run_recipe(command_invoke, recipe_id, params or {}, world_path, False, timeout_seconds)
 
 
 @mcp.tool()

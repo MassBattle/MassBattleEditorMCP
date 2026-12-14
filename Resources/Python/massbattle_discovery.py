@@ -1,0 +1,299 @@
+"""Local ranking over the current editor contract, intent catalog, recipes and registered tools."""
+
+import asyncio
+import json
+import re
+import time
+from pathlib import Path
+
+from massbattle_workflows import REVIEWED
+
+
+_VOCABULARY = json.loads(Path(__file__).with_name("massbattle_aliases.json").read_text(encoding="utf-8"))
+_ALIASES = _VOCABULARY["aliases"]
+_TOKENS = _VOCABULARY["tokens"]
+_CHINESE = re.compile("|".join(sorted((key for key in _TOKENS if not key.isascii()), key=len, reverse=True)))
+_STOP = set(("i how can do to on a the an my for what is at in of with and it by please want "
+             "are does did me us you we our your could would should will be been which this that "
+             "if just like need tell about some from there much many actually then again right all").split())
+_QUESTION = re.compile(r"\b(?:what|which|how (?:fast|much|many)|where|whether|will)\b")
+_NEGATED_WRITE = re.compile(r"\b(?:without|never|do not|don.t)\s+(?:apply|modify|edit|sav|writ|chang|overwrit|delet|bak)")
+_READ = set("get list describe query validate preview inspect plan status find check".split())
+_WRITE = set("set increase decrease save delete create apply clear remove add patch duplicate bake generate".split())
+_CONTEXT = set("agent unit config projectile loot sim live panel current creator".split())
+_ACTIONS = (_READ - {"status"}) | {"set", "increase", "decrease"}
+_READ_IDS = {"Blueprint.Graph", "Blueprint.Skeleton", "Sim.Status", "Config.Intents", "ATT.Probe",
+             "Creator.PlanGenerate", "Recipes.Validate", "Spatial.Query", "Recipes.List"}
+# A plan can be the object of a write (unit_apply_plan). Only reviewed tools may
+# be called from a read search, including previews that never modify assets.
+_READ_TOOLS = {
+    "massbattle_ping", "operation_status",
+    "unit_get_api_status", "unit_list", "unit_get", "unit_get_schema", "unit_find_assets",
+    "unit_plan_write", "unit_preview_plan",
+    "projectile_get_api_status", "projectile_list", "projectile_query", "projectile_get",
+    "projectile_get_schema", "projectile_validate",
+    "style_summarize_units", "style_plan_organize_units",
+    "editor_get_status", "editor_list_profiles", "editor_get_profile",
+    "editor_plan_create_vat_unit", "editor_validate_create_vat_unit", "editor_plan_create_vat_unit_from_selection",
+    "editor_inspect_actor_assembly", "editor_inspect_vat_animation", "editor_plan_create_vat_unit_from_actor",
+    "editor_plan_organize_unit_assets",
+    "effect_asset_get_api_status", "effect_asset_query", "effect_asset_read_summary",
+}
+
+
+def _words(value):
+    # Split identifiers before folding case so that MoveSpeed and VATTextures remain searchable.
+    # Keep dimensions intact in both Loco2D and standalone 2D.
+    value = re.sub(r"(?<!\d)([12])[Dd](?![A-Za-z0-9])", r" \1d ", value)
+    value = re.sub(r"(?i)\b(?:eight|8)[ -]?(?:ways?|directional|directions?)\b", "2d", value)
+    value = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", value)
+    value = _CHINESE.sub(lambda m: " " + _TOKENS[m[0]] + " ", value)
+    return [word for token in re.findall("[a-z0-9]+", value.lower())
+            for word in _TOKENS.get(token, token).split() if word not in _STOP]
+
+
+def _normal(value):
+    return " ".join(_words(value))
+
+
+def _readable(key, dedicated):
+    # destructive=false also describes many runtime mutations.
+    if dedicated:
+        return key in _READ_TOOLS
+    return key in _READ_IDS or key.rsplit(".", 1)[-1].startswith(("Get", "List", "Describe", "Read", "Validate"))
+
+
+class Catalog:
+    def __init__(self, commands, intents, recipes, tools):
+        self.commands = {row["id"]: row for row in commands}
+        self.entries = []
+        for row in commands:
+            self._add("command", row, row["id"], row.get("summary", ""), row.get("args", []))
+        for row in intents:
+            self._add("intent", row, row["id"], row.get("goal", ""), [])
+        for row in recipes:
+            self._add("recipe", row, row["id"], row.get("goal", ""), row.get("params", []))
+        for tool in tools:
+            if tool.name.startswith("command_") or tool.name == "recipe_run":
+                continue
+            schema = tool.inputSchema
+            args = [{"name": name, "required": name in schema.get("required", [])}
+                    for name in schema.get("properties", {})]
+            self._add("tool", {}, tool.name, tool.description or "", args)
+
+    def _add(self, kind, row, key, summary, args):
+        paths = [step["path"] for step in row.get("steps", []) if "path" in step]
+        primary = [key, row.get("title", ""), *_ALIASES.get(key, [])]
+        words = set(_words(" ".join(primary + row.get("tags", []) + paths)))
+        if kind == "intent" and row["class"] == "Agent":
+            # Unit is a configuration type hint here, not a synonym for every live entity.
+            words.add("unit")
+        primary_words = set(_words(" ".join([key, *_ALIASES.get(key, [])])))
+        arg_names = set(_words(" ".join(arg["name"] for arg in args)))
+        details = set(_words(summary + " " + " ".join(arg.get("doc", "") for arg in args)))
+        self.entries.append((kind, key, row, args, paths, primary, primary_words, words, arg_names, details, summary))
+
+    def search(self, query, target="", limit=5, mode="auto"):
+        if not query.strip() or len(query) > 512 or mode not in ("auto", "read", "write") or not 1 <= limit <= 10:
+            return {"success": False, "code": "InvalidArgs",
+                    "error": "Supply query (1..512 chars), mode auto/read/write and limit 1..10."}
+        raw = query.strip().casefold()
+        phrase = _normal(query)
+        terms = set(phrase.split())
+        identifiers = set(re.findall(r"[a-z0-9]+(?:[._][a-z0-9]+)+", raw))
+        # Questions about existing values should read the asset. Keep a bare field path
+        # as a schema lookup, and give explicit no-write language precedence over verbs.
+        value_request = bool(terms & {"current", "get", "query"}) or bool(_QUESTION.search(raw))
+        read = mode == "read" or (mode == "auto" and (
+            bool(terms & _READ) or bool(_NEGATED_WRITE.search(raw)) or bool(_QUESTION.search(raw))
+            or (value_request and not terms & _WRITE)))
+        preview_patch = "preview" in terms and bool(terms & _WRITE) and mode != "read"
+        write = mode == "write" or (mode == "auto" and not read and bool(terms & _WRITE))
+        topics = (terms - _ACTIONS) or terms
+        subject = topics - _CONTEXT
+        unexplained = re.search(r"[\u4e00-\u9fff]{2,}", _CHINESE.sub(" ", query))
+        context_only = not subject and unexplained and not terms & (_READ | _WRITE)
+        focus = set(_words(target))
+        unspecified_read = read and terms == {"get"} and not focus
+        classes = (focus or terms) & {"agent", "projectile", "loot"}
+        if not classes and "unit" in (focus or terms):
+            classes.add("agent")
+        results = []
+        for kind, key, row, args, paths, primary, primary_words, words, arg_names, details, summary in self.entries:
+            exact = raw == key.casefold() or key.casefold() in identifiers
+            path = next((p for p in paths if p.casefold() in identifiers or p.casefold() == raw), None)
+            if kind == "intent" and classes and row["class"].lower() not in classes:
+                continue
+            direct_alias = raw in (s.casefold() for s in primary)
+            readable = kind in ("recipe", "intent") or (not row.get("destructive") and _readable(key, kind == "tool"))
+            if read and not readable and not exact:
+                continue
+            # Adding samples edits an existing option. Only suggest creating another
+            # option when the request explicitly names that operation.
+            if key == "MeshPrep.Loco.AddItem" and not exact:
+                if not terms & {"add", "create", "new"} or not terms & {"variant", "option", "item"}:
+                    continue
+            if not exact and not direct_alias and not path:
+                if context_only or unspecified_read:
+                    continue
+                # A class, panel or target hint alone cannot support a hit on a specific task.
+                if subject and not subject.intersection(words | arg_names | details):
+                    continue
+                # Enumerating a class does not express a field-level intent.
+                if kind == "intent" and not subject.intersection(words):
+                    continue
+            core = topics & words
+            secondary = (topics - core) & arg_names
+            weak = (topics - core - secondary) & details
+            if not exact and not direct_alias and not path and not (core or secondary or weak):
+                continue
+            score = 16 * len(core) + 6 * len(secondary) + 2 * len(weak)
+            score += 8 * len(focus & words) + 8 * len(topics & primary_words)
+            if terms and terms <= words:
+                score += 18
+            if topics and topics <= words:
+                score += 12
+            if focus and focus <= words:
+                score += 12
+            if (read and readable) or (write and not readable):
+                score += 6
+            if not write and readable:
+                score += 2
+            id_words = set(_words(key))
+            # A requested domain (e.g. sim) disambiguates shared subjects such as speed.
+            score += 12 * len(topics & id_words & _CONTEXT)
+            score += 6 * len(terms & id_words & (_READ | _WRITE))
+            if subject and subject <= id_words:
+                score += 10
+            if subject and subject <= primary_words:
+                score += 12
+            if kind == "intent" and not path and subject <= primary_words:
+                score += 10
+            if kind == "intent" and ("agent" in classes and row["class"] == "Agent"):
+                score += 6
+            if kind == "recipe" and "recipe" not in terms:
+                score -= 9
+            if kind == "intent" and not direct_alias and not path and len(terms) == 1 and terms <= _CONTEXT:
+                continue
+            if kind == "intent" and (write or read) and topics.intersection(words):
+                score += 8
+            # Exact aliases outrank long summaries that happen to mention many terms.
+            matched = next((v for v in primary if v and
+                            (raw == v.casefold() or (phrase and v.isascii() and phrase == _normal(v)))), None)
+            if matched:
+                score += 80 if direct_alias else 70
+            if exact or path:
+                score += 1000 if exact else 600
+            if score <= 0:
+                continue
+            reason = path or matched or ", ".join(sorted(core | secondary | weak))
+            hit = {"kind": kind, "id": key, "reason": reason, "summary": summary[:200]}
+            if kind == "intent":
+                hit["fields"] = paths[:8]
+                hit["class"] = row["class"]
+                if write or preview_patch:
+                    name = "Config.ApplyPatch"
+                else:
+                    name = "Config.Get" if value_request else "Config.Describe"
+                if name not in self.commands:
+                    name = "Config.Intents"
+                if name == "Config.Describe" and paths:
+                    inputs = {"class": row["class"], "path": path or paths[0]}
+                elif name == "Config.Get":
+                    inputs = {"paths": [path] if path else paths[:8]}
+                elif name == "Config.ApplyPatch":
+                    inputs = {"commit": False}
+                else:
+                    name, inputs = "Config.Intents", {"id": key}
+                if name not in self.commands:
+                    continue
+                hit["call"] = {"tool": "command_invoke", "command_id": name, "args": inputs}
+                hit["missing"] = [arg["name"] for arg in self.commands[name].get("args", [])
+                                  if arg.get("required") and arg["name"] not in inputs]
+                hit["effect"] = "preview" if name == "Config.ApplyPatch" else "read"
+            elif kind == "recipe":
+                hit["call"] = {"tool": "command_invoke", "command_id": "Recipes.List", "args": {"id": key}}
+                hit["missing"] = []
+                runnable = (key in REVIEWED and " ".join(s["command"] for s in row["steps"]) == REVIEWED[key]
+                            and "Recipes.Validate" in self.commands and "Sim.Status" in self.commands
+                            and all(s["command"] in self.commands for s in row["steps"]))
+                if runnable:
+                    hit["call"] = {"tool": "recipe_run", "recipe_id": key, "execute": False, "params": {}}
+                    hit["missing"] = ["params." + arg["name"] for arg in args if arg.get("required")]
+                hit["effect"] = "preview" if runnable else "read"
+            else:
+                hit["missing"] = [arg["name"] for arg in args if arg.get("required")]
+                hit["effect"] = "read" if readable else "mayModify"
+                if kind == "tool":
+                    if not readable and not (write or direct_alias or exact):
+                        continue
+                    if not readable and (read or not (write or exact)):
+                        hit["clarify"] = "Confirm the write and its destination before using this tool."
+                    else:
+                        hit["call"] = {"tool": key}
+                else:
+                    hit["call"] = {"tool": "command_invoke", "command_id": key, "args": {}}
+                    hit["requiresPanels"] = row.get("requiredPanels") or (
+                        [row.get("requiredPanel") or row["panel"]] if row.get("requiresPanelOpen") else [])
+                    hit["destructive"] = row.get("destructive", False)
+                    hit["supportsDryRun"] = row.get("supportsDryRun", False)
+                    if key.startswith("MeshPrep.Loco2D.") and key != "MeshPrep.Loco2D.List":
+                        hit["missing"] = list(dict.fromkeys([*hit["missing"], "set", "item"]))
+                    if not readable and read:
+                        hit["call"] = {"tool": "command_describe", "command_id": key}
+                        hit["missing"] = []
+                        hit["effect"] = "read"
+                    elif not readable and hit["supportsDryRun"]:
+                        hit["call"]["flags"] = {"dryRun": True}
+                        hit["effect"] = "preview"
+                    elif not readable and (not (write or exact) or (not focus and phrase == "bake")):
+                        hit["call"] = {"tool": "command_describe", "command_id": key}
+                        hit["missing"] = []
+            results.append((score, hit))
+        results.sort(key=lambda item: (-item[0], item[1]["id"]))
+        output = {"success": True, "matches": [item[1] for item in results[:limit]], "total": len(results)}
+        if not focus and phrase in ("speed", "bake"):
+            output["clarify"] = ("Movement, turn, animation playback or simulation speed?" if phrase == "speed"
+                                 else "Live draft, source mesh or assembly template?")
+        if not results and unspecified_read:
+            output["clarify"] = "What do you want to inspect? Name an asset, field, command or runtime state."
+        elif not results:
+            output["hint"] = "Try a command id, a field path, fewer words or refresh=true."
+        return output
+
+
+class Discovery:
+    """One short-lived snapshot per MCP server. A failed refresh never substitutes stale entries."""
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._expires = 0
+        self._catalog = None
+        self._warnings = []
+
+    async def search(self, listing, invoke, tools, query, target, limit, mode, refresh):
+        async with self._lock:
+            if refresh or time.monotonic() >= self._expires:
+                self._expires = 0
+                response = await listing()
+                if response.get("success") is not True:
+                    return response
+                commands = response["commands"]
+                ids = {row["id"] for row in commands}
+                warnings, sources = [], []
+                for name, key in (("Config.Intents", "entries"), ("Recipes.List", "recipes")):
+                    rows = []
+                    if name in ids:
+                        reply = await invoke(name, {}, {"presentation": "silent", "confirm": "reject"})
+                        if reply.get("success") and isinstance((reply.get("data") or {}).get(key), list):
+                            rows = reply["data"][key]
+                        else:
+                            warnings.append({"source": name, "code": reply.get("code", "Unavailable")})
+                    sources.append(rows)
+                self._catalog = Catalog(commands, *sources, await tools())
+                self._warnings = warnings
+                self._expires = time.monotonic() + (5 if warnings else 60)
+            result = self._catalog.search(query, target, limit, mode)
+            if self._warnings:
+                result["warnings"] = self._warnings
+            return result

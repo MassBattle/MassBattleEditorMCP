@@ -1,0 +1,22 @@
+[
+  ["看看我的单位跑多快", "", "agent.move-speed", "Config.Get"],
+  ["士兵走路快慢怎么改", "", "agent.move-speed", "Config.ApplyPatch"],
+  ["单位现在有多少血", "", "agent.health", "Config.Get"],
+  ["想让这个兵跑得再快点", "", "agent.move-speed", "Config.ApplyPatch"],
+  ["改一下士兵转速", "", "agent.turn", "Config.ApplyPatch"],
+  ["帮我把单位跑速提高", "", "agent.move-speed", "Config.ApplyPatch"],
+  ["查当前仿真状态", "", "Sim.Status", "Sim.Status"],
+  ["暂停再推进两帧然后恢复", "", "session.pause_step_resume", "recipe_run"],
+  ["what is the unit movement speed", "", "agent.move-speed", "Config.Get"],
+  ["which assets will be overwritten", "Creator", "Creator.PlanGenerate", "Creator.PlanGenerate"],
+  ["what are the available recipes", "", "Recipes.List", "Recipes.List"],
+  ["please tell me how fast my soldiers run", "", "agent.move-speed", "Config.Get"],
+  ["can you adjust the walking speed of my unit", "AgentConfig", "agent.move-speed", "Config.ApplyPatch"],
+  ["what is my current agent HP", "", "agent.health", "Config.Get"],
+  ["which recipes can I use", "", "Recipes.List", "Recipes.List"],
+  ["please show me the current simulation status", "", "Sim.Status", "Sim.Status"],
+  ["我想知道AgentConfig的Move.XY.MoveSpeed现在是多少", "", "agent.move-speed", "Config.Get"],
+  ["我想预览一下调整转向速度", "AgentConfig", "agent.turn", "Config.ApplyPatch"],
+  ["怎么查看Creator的输出路径", "Creator", "Creator.PlanGenerate", "Creator.PlanGenerate"],
+  ["可以用哪些配方", "", "Recipes.List", "Recipes.List"]
+]

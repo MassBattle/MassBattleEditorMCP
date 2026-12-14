@@ -12,8 +12,11 @@
 #include "MassBattleProjectileMCPApi.h"
 #include "MassBattleUnitEditorMCPApi.h"
 #include "MassBattleUnitMCPApi.h"
+#include "Mcp/MassBattleEditorCommandRegistry.h"
+#include "Mcp/MassBattleEditorOpResult.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/ScopeLock.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "SocketSubsystem.h"
@@ -32,6 +35,19 @@ namespace
 		FString Output;
 		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
 		FJsonSerializer::Serialize(Root, Writer);
+		return Output;
+	}
+
+	/** A flag/argument rejection in the same envelope as a command result: callers branch on
+	 *  `code`, so a transport-level error must carry one too. */
+	FString ErrorResultJson(const FString& Message)
+	{
+		const FMassBattleOpResult Result = FMassBattleOpResult::Failure(MassBattleOpCodes::InvalidArgs, Message);
+		TSharedPtr<FJsonObject> Root = Result.ToJson();
+		Root->SetBoolField(TEXT("success"), false);
+		FString Output;
+		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+		FJsonSerializer::Serialize(Root.ToSharedRef(), Writer);
 		return Output;
 	}
 
@@ -75,6 +91,135 @@ namespace
 		return static_cast<float>(Value);
 	}
 
+	/**
+	 * The generic command door: every editor command the MassBattle command registry publishes
+	 * (Config.*, Sim.*, Spatial.*, Spawn.*, Damage.*, Debuff.*, Anim.*, Recipes.*, the authoring
+	 * families) is reachable without teaching this bridge each id. The tool list is data, not code.
+	 */
+	TSharedPtr<FJsonObject> CommandDescJson(const FMassBattleCommandDesc& Desc)
+	{
+		return FMassBattleEditorCommandRegistry::DescribeJson(Desc);
+	}
+
+	bool ParseJsonObjectText(const FString& Text, TSharedPtr<FJsonObject>& OutObject)
+	{
+		OutObject.Reset();
+		if (Text.TrimStartAndEnd().IsEmpty()) return true;
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
+		return FJsonSerializer::Deserialize(Reader, OutObject) && OutObject.IsValid();
+	}
+
+	FString SerializeJson(const TSharedPtr<FJsonObject>& Root)
+	{
+		FString Output;
+		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+		FJsonSerializer::Serialize(Root.ToSharedRef(), Writer);
+		return Output;
+	}
+
+	FString CommandListJson(const FString& OptionsJson)
+	{
+		TSharedPtr<FJsonObject> Options;
+		if (!ParseJsonObjectText(OptionsJson, Options)) return ErrorJson(TEXT("MCP_CommandList: OptionsJson must be an object."));
+
+		FString Panel, Contains;
+		if (Options.IsValid())
+		{
+			Options->TryGetStringField(TEXT("panel"), Panel);
+			Options->TryGetStringField(TEXT("contains"), Contains);
+		}
+
+		TArray<TSharedPtr<FJsonValue>> Commands;
+		for (const FMassBattleCommandDesc& Desc : FMassBattleEditorCommandRegistry::Get().List())
+		{
+			if (!Panel.IsEmpty() && !Desc.Panel.Equals(Panel, ESearchCase::IgnoreCase)) continue;
+			if (!Contains.IsEmpty() && !Desc.Id.Contains(Contains, ESearchCase::IgnoreCase)
+				&& !Desc.Summary.Contains(Contains, ESearchCase::IgnoreCase)) continue;
+			Commands.Add(MakeShared<FJsonValueObject>(CommandDescJson(Desc)));
+		}
+
+		TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("success"), true);
+		Root->SetNumberField(TEXT("count"), Commands.Num());
+		Root->SetArrayField(TEXT("commands"), Commands);
+		return SerializeJson(Root);
+	}
+
+	FString CommandDescribeJson(const FString& CommandId)
+	{
+		const FMassBattleCommandDesc* Desc = FMassBattleEditorCommandRegistry::Get().Find(CommandId);
+		if (!Desc)
+		{
+			return ErrorJson(FString::Printf(TEXT("Unknown command id '%s'."), *CommandId));
+		}
+		TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("success"), true);
+		Root->SetObjectField(TEXT("command"), CommandDescJson(*Desc));
+		return SerializeJson(Root);
+	}
+
+	FString CommandInvokeJson(const FString& CommandId, const FString& ArgsJson, const FString& FlagsJson, const FString& RequestId)
+	{
+		TSharedPtr<FJsonObject> Args;
+		if (!ParseJsonObjectText(ArgsJson, Args)) return ErrorResultJson(TEXT("MCP_CommandInvoke: ArgsJson must be a JSON object."));
+		TSharedPtr<FJsonObject> Flags;
+		if (!ParseJsonObjectText(FlagsJson, Flags)) return ErrorResultJson(TEXT("MCP_CommandInvoke: FlagsJson must be a JSON object."));
+
+		FMassBattleCommandContext Context;
+		Context.bRemoteRequest = true;
+		Context.OperationId = RequestId;
+		Context.Confirm = EMassBattleConfirmPolicy::AutoConfirm;
+		if (Flags.IsValid())
+		{
+			for (const TPair<FString, TSharedPtr<FJsonValue>>& Flag : Flags->Values)
+			{
+				if (Flag.Key == TEXT("dryRun"))
+				{
+					if (!Flag.Value.IsValid() || Flag.Value->Type != EJson::Boolean)
+					{
+						return ErrorResultJson(TEXT("MCP_CommandInvoke: flags.dryRun must be a boolean."));
+					}
+					Context.bDryRun = Flag.Value->AsBool();
+				}
+				else if (Flag.Key == TEXT("confirm"))
+				{
+					if (!Flag.Value.IsValid() || Flag.Value->Type != EJson::String)
+					{
+						return ErrorResultJson(TEXT("MCP_CommandInvoke: flags.confirm must be auto, reject or interactive."));
+					}
+					const FString Confirm = Flag.Value->AsString();
+					if (Confirm == TEXT("auto")) Context.Confirm = EMassBattleConfirmPolicy::AutoConfirm;
+					else if (Confirm == TEXT("reject")) Context.Confirm = EMassBattleConfirmPolicy::Reject;
+					else if (Confirm == TEXT("interactive")) Context.Confirm = EMassBattleConfirmPolicy::Interactive;
+					else return ErrorResultJson(TEXT("MCP_CommandInvoke: flags.confirm must be auto, reject or interactive."));
+				}
+				else if (Flag.Key == TEXT("presentation"))
+				{
+					if (!Flag.Value.IsValid() || Flag.Value->Type != EJson::String)
+					{
+						return ErrorResultJson(TEXT("MCP_CommandInvoke: flags.presentation must be silent, normal or show."));
+					}
+					const FString Presentation = Flag.Value->AsString();
+					if (Presentation == TEXT("silent")) Context.Presentation = EMassBattlePresentationMode::Silent;
+					else if (Presentation == TEXT("normal")) Context.Presentation = EMassBattlePresentationMode::Normal;
+					else if (Presentation == TEXT("show")) Context.Presentation = EMassBattlePresentationMode::Show;
+					else return ErrorResultJson(TEXT("MCP_CommandInvoke: flags.presentation must be silent, normal or show."));
+				}
+				else
+				{
+					return ErrorResultJson(FString::Printf(TEXT("MCP_CommandInvoke: unknown flags key '%s'."), *Flag.Key));
+				}
+			}
+		}
+
+		const FMassBattleOpResult Result = FMassBattleEditorCommandRegistry::Get().Invoke(CommandId, Args, Context);
+		TSharedPtr<FJsonObject> Root = Result.ToJson();
+		Root->SetBoolField(TEXT("success"), Result.bOk);
+		Root->SetStringField(TEXT("command"), CommandId);
+		if (!RequestId.IsEmpty()) Root->SetStringField(TEXT("requestId"), RequestId);
+		return SerializeJson(Root);
+	}
+
 	FString JsonParam(const TSharedPtr<FJsonObject>& Params, const TCHAR* Name, const FString& DefaultValue = TEXT("{}"))
 	{
 		if (!Params.IsValid())
@@ -98,6 +243,56 @@ namespace
 		}
 
 		return DefaultValue;
+	}
+
+	// A lost socket cannot cancel game-thread work. Keep a bounded receipt for callers
+	// that reconnect to check the outcome, including while the editor is still busy.
+	struct FCommandReceipt
+	{
+		FString Id;
+		FString Command;
+		FString Result;
+		bool bFinished = false;
+	};
+
+	FCriticalSection ReceiptLock;
+	TArray<FCommandReceipt> Receipts;
+
+	FString CommandReceipt(const FString& RequestId, const FString& Command = FString())
+	{
+		FScopeLock Lock(&ReceiptLock);
+		const FCommandReceipt* Found = Receipts.FindByPredicate([&](const FCommandReceipt& Entry) { return Entry.Id == RequestId; });
+		if (!Found && !Command.IsEmpty())
+		{
+			constexpr int32 MaxReceipts = 64;
+			if (Receipts.Num() >= MaxReceipts)
+			{
+				const int32 Index = Receipts.IndexOfByPredicate([](const FCommandReceipt& Entry) { return Entry.bFinished; });
+				if (Index == INDEX_NONE) return ErrorResultJson(TEXT("Too many pending commands. Check operation status first."));
+				Receipts.RemoveAt(Index);
+			}
+			FCommandReceipt& Entry = Receipts.AddDefaulted_GetRef();
+			Entry.Id = RequestId;
+			Entry.Command = Command;
+			return FString();
+		}
+		TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetStringField(TEXT("requestId"), RequestId);
+		const bool bDuplicate = !Command.IsEmpty();
+		Root->SetBoolField(TEXT("success"), Found && !bDuplicate);
+		Root->SetStringField(TEXT("code"), bDuplicate ? TEXT("DuplicateRequest") : !Found ? TEXT("OutcomeUnknown") : Found->bFinished ? TEXT("Finished") : TEXT("Pending"));
+		if (Found) Root->SetStringField(TEXT("command"), Found->Command);
+		if (bDuplicate || !Found)
+		{
+			Root->SetStringField(TEXT("error"), bDuplicate ? TEXT("Request id already used. Check operation_status.") : TEXT("No retained receipt. Inspect the target before retrying."));
+		}
+		else if (Found->bFinished)
+		{
+			TSharedPtr<FJsonObject> Result;
+			if (ParseJsonObjectText(Found->Result, Result) && Result.IsValid()) Root->SetObjectField(TEXT("result"), Result);
+			else Root->SetBoolField(TEXT("resultOmitted"), true);
+		}
+		return SerializeJson(Root);
 	}
 
 	double GameThreadCommandTimeoutSeconds(const TSharedPtr<FJsonObject>& Params)
@@ -231,16 +426,38 @@ void UMassBattleMCPBridge::StopServer()
 
 FString UMassBattleMCPBridge::ExecuteCommand(const FString& CommandType, const TSharedPtr<FJsonObject>& Params)
 {
-	if (IsInGameThread())
+	const bool bStatus = CommandType == TEXT("MCP_OperationStatus");
+	const FString RequestId = bStatus || CommandType == TEXT("MCP_CommandInvoke") ? StringParam(Params, TEXT("RequestId")) : FString();
+	if (bStatus) return CommandReceipt(RequestId);
+	if (!RequestId.IsEmpty())
 	{
-		return InternalExecuteCommand(CommandType, Params);
+		if (RequestId.Len() > 128) return ErrorResultJson(TEXT("RequestId exceeds 128 characters."));
+		const FString CommandId = StringParam(Params, TEXT("CommandId"));
+		if (CommandId.IsEmpty()) return ErrorResultJson(TEXT("CommandId is required."));
+		const FString Rejection = CommandReceipt(RequestId, CommandId);
+		if (!Rejection.IsEmpty()) return Rejection;
 	}
+	auto Execute = [this, CommandType, Params, RequestId]()
+	{
+		FString Response = InternalExecuteCommand(CommandType, Params);
+		if (!RequestId.IsEmpty())
+		{
+			FScopeLock Lock(&ReceiptLock);
+			if (FCommandReceipt* Entry = Receipts.FindByPredicate([&](const FCommandReceipt& Row) { return Row.Id == RequestId; }))
+			{
+				Entry->bFinished = true;
+				if (Response.Len() <= 131072) Entry->Result = Response;
+			}
+		}
+		return Response;
+	};
+	if (IsInGameThread()) return Execute();
 
 	TPromise<FString> Promise;
 	TFuture<FString> Future = Promise.GetFuture();
-	AsyncTask(ENamedThreads::GameThread, [this, CommandType, Params, Promise = MoveTemp(Promise)]() mutable
+	AsyncTask(ENamedThreads::GameThread, [Execute = MoveTemp(Execute), Promise = MoveTemp(Promise)]() mutable
 	{
-		Promise.SetValue(InternalExecuteCommand(CommandType, Params));
+		Promise.SetValue(Execute());
 	});
 
 	const double TimeoutSeconds = GameThreadCommandTimeoutSeconds(Params);
@@ -249,10 +466,15 @@ FString UMassBattleMCPBridge::ExecuteCommand(const FString& CommandType, const T
 		return Future.Get();
 	}
 
-	return ErrorJson(FString::Printf(
+	TSharedPtr<FJsonObject> Timeout = MakeShared<FJsonObject>();
+	Timeout->SetBoolField(TEXT("success"), false);
+	Timeout->SetStringField(TEXT("code"), TEXT("OutcomeUnknown"));
+	if (!RequestId.IsEmpty()) Timeout->SetStringField(TEXT("requestId"), RequestId);
+	Timeout->SetStringField(TEXT("error"), FString::Printf(
 		TEXT("Timed out after %.0f seconds executing command on the game thread: %s. The queued editor task may still complete; read back the target before retrying."),
 		TimeoutSeconds,
 		*CommandType));
+	return SerializeJson(Timeout);
 }
 
 FString UMassBattleMCPBridge::InternalExecuteCommand(const FString& CommandType, const TSharedPtr<FJsonObject>& Params)
@@ -261,6 +483,10 @@ FString UMassBattleMCPBridge::InternalExecuteCommand(const FString& CommandType,
 	{
 		return TEXT("{\"success\":true,\"message\":\"pong\"}");
 	}
+
+	if (CommandType == TEXT("MCP_CommandList")) { return CommandListJson(JsonParam(Params, TEXT("OptionsJson"))); }
+	if (CommandType == TEXT("MCP_CommandDescribe")) { return CommandDescribeJson(StringParam(Params, TEXT("CommandId"))); }
+	if (CommandType == TEXT("MCP_CommandInvoke")) return CommandInvokeJson(StringParam(Params, TEXT("CommandId")), JsonParam(Params, TEXT("ArgsJson")), JsonParam(Params, TEXT("FlagsJson")), StringParam(Params, TEXT("RequestId")));
 
 	if (CommandType == TEXT("MCP_UnitGetApiStatus")) { return UMassBattleUnitMCPApi::MCP_UnitGetApiStatus(); }
 	if (CommandType == TEXT("MCP_UnitList")) { return UMassBattleUnitMCPApi::MCP_UnitList(JsonParam(Params, TEXT("OptionsJson"))); }
