@@ -17,7 +17,8 @@
     "user_inputs": [
       "Source/MassBattleEditorMCP/Public/**/*.h"
     ],
-    "output": "Saved/Documentation/Website",
+    "output": "Documentation/Website",
+    "remote": "winyunq",
     "translation_directory": "Docs/TranslationMemory"
   },
   "data": [

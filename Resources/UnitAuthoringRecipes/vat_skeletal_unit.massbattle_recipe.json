@@ -109,7 +109,7 @@
     },
     {
       "id": "merge_unit_data",
-      "tool": "MCP_UnitPlanMergeUpdate",
+      "tool": "MCP_UnitMergeUpdate",
       "description": "Union-merge generated Visualize, LODShared, AnimShared, and balance defaults into the target unit."
     }
   ],
@@ -133,14 +133,6 @@
     "Data": {
       "PhysicsShared": {
         "ColliderMult": 0.85
-      },
-      "Debuff": {
-        "LaunchParams": {
-          "bCanLaunch": false
-        }
-      },
-      "Defence": {
-        "LaunchImmuneAlive": 1
       },
       "Move": {
         "XY": {

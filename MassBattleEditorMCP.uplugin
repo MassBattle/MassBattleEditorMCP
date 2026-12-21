@@ -26,6 +26,8 @@
 		}
 	],
 	"Plugins": [
+		{ "Name": "Interchange", "Enabled": true },
+		{ "Name": "MassBattleSingleTurret", "Enabled": true },
 		{
 			"Name": "MassGameplay",
 			"Enabled": true

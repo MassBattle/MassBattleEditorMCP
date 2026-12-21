@@ -4,6 +4,7 @@
 #include "DataAssets/MassBattleAgentConfigDataAsset.h"
 #include "Engine/Blueprint.h"
 #include "Components/SceneComponent.h"
+#include "Components/ChildActorComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/ArrowComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -79,6 +80,8 @@ AMassBattleUnitSource::AMassBattleUnitSource()
 {
 	PrimaryActorTick.bCanEverTick = false;
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+	Model = CreateDefaultSubobject<UChildActorComponent>(TEXT("Model"));
+	Model->SetupAttachment(RootComponent);
 	Body = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Body"));
 	Body->SetupAttachment(RootComponent);
 	TurretPivot = CreateDefaultSubobject<UArrowComponent>(TEXT("TurretPivot"));
@@ -98,7 +101,6 @@ AMassBattleUnitSource::AMassBattleUnitSource()
 	Muzzle->ComponentTags.Add(TEXT("MBST_Muzzle"));
 	Muzzle->ArrowColor = FColor::Red;
 	UnitData = CreateDefaultSubobject<UMassBattleAgentConfigDataAsset>(TEXT("UnitData"));
-	LastUpdatedSource = CreateDefaultSubobject<UMassBattleAgentConfigDataAsset>(TEXT("LastUpdatedSource"));
 }
 
 void AMassBattleUnitSource::OnConstruction(const FTransform& Transform)

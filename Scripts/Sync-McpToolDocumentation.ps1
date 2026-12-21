@@ -12,8 +12,11 @@ foreach ($headerPath in [System.IO.Directory]::EnumerateFiles((Join-Path $plugin
         $lines = foreach ($line in ($comment -split '\r?\n')) {
             $text = $line -replace '^\s*\*\s?', ''
             if ($text -match '^\s*@ProductDocument\s*$') { continue }
-            $text = $text -replace '@(?:brief|details)\s+', ''
-            $text = $text -replace '@param\[in\]\s+(\w+)\s+', '${1}: '
+            $text = $text -replace '^@brief\s+\w+\s+', ''
+            $text = $text -replace '^@details\s+', ''
+            $text = $text -replace '^@param\[in\]\s+\w+\s+MCP\s+(\w+)\.\s+', '${1} — '
+            $text = $text -replace '^@par MCP input\s+', ''
+            $text = $text -replace '^@par\s+', '### '
             $text = $text -replace '@return\s+', 'Returns: '
             $text = $text -replace '@pre\s+', 'Before calling: '
             $text = $text -replace '@post\s+', 'After completion: '

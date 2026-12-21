@@ -13,11 +13,11 @@
 !/skills
 !/Scripts
 !/*.uplugin
-!/Source/
-!/Config/
-!/Content/
-!/Resources/
-!/Shaders/
+!/Source
+!/Config
+!/Content
+!/Resources
+!/Shaders
 
 # Generated files and caches are never project inputs.
 **/Binaries/
@@ -32,3 +32,9 @@
 *.log
 *.bak
 *.codex-bak-*
+
+!/Source/
+!/Source/MassBattleEditorMCP/
+!/Source/MassBattleEditorMCP/Private/
+!/Source/MassBattleEditorMCP/Private/BatchEffects/
+!/Source/MassBattleEditorMCP/Private/BatchEffects/FX9Scheduler.cpp

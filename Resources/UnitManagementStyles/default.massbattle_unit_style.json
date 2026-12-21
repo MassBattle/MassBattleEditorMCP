@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "default",
   "display_name": "Default MassBattle Unit Management Style",
-  "description": "Default style profile for compact unit queries, balance export, and generated asset organization.",
+  "description": "Default style profile for compact unit queries, balance export, and generated asset organization. Source Actor local Z=0 is the ground plane. Omitted vertical offsets inherit that origin through the authoring templates.",
   "default_scan_roots": [
     "/MassBattle",
     "/Game/Unit",
@@ -175,6 +175,7 @@
   },
   "authoring_defaults": {
     "recipe_id": "vat_skeletal_unit",
+    "source_actor_ground_z": 0.0,
     "default_unit_template": "/Game/Unit/Shared/Defaults/AgentConfig_CombatDefault_Infantry.AgentConfig_CombatDefault_Infantry",
     "default_unit_templates": {
       "default": "/Game/Unit/Shared/Defaults/AgentConfig_CombatDefault_Infantry.AgentConfig_CombatDefault_Infantry",

@@ -108,9 +108,7 @@ Note: `FFxConfig.AgentBehaviorState` uses `EAgentBehaviorState`. Writable values
 | Unit MCP | `unit_export` | Available | Export compact unit balance tables for analysis or batch review. |
 | Unit MCP | `unit_find_assets` | Available | Find candidate SkeletalMesh, Renderer, Niagara, and related assets for unit authoring. |
 | Unit MCP | `unit_create` | Available | Create a new unit; use the default template when no template is provided; optional initial unit data is supported. |
-| Unit MCP | `unit_plan_write` | Available | Plan a union-write and return a reviewable diff without mutating the unit. |
-| Unit MCP | `unit_preview_plan` | Available | Read a saved unit mutation plan and its complete diff. |
-| Unit MCP | `unit_apply_plan` | Available | Apply a reviewed unit mutation plan and optionally save the unit. |
+| Unit MCP | `unit_update_source` | Available | Export a source blueprint with the same operation as its Update button. |
 | Unit MCP | `unit_write` | Available | Union-write partial source-aligned JSON to an existing unit; omitted fields stay unchanged. |
 | Unit MCP | `unit_delete` | Available | Explicitly delete or soft-delete a unit; dry-run by default. |
 | Projectile MCP | `projectile_list` | Available | List `MassBattleProjectileConfigDataAsset` assets under selected roots. |

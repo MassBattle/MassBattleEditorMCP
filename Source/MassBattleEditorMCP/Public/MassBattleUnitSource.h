@@ -38,6 +38,8 @@ public:
 	virtual void OnConstruction(const FTransform& Transform) override;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Source Geometry")
+	TObjectPtr<class UChildActorComponent> Model;
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Source Geometry")
 	TObjectPtr<UStaticMeshComponent> Body;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Source Geometry")
 	TObjectPtr<UStaticMeshComponent> Turret;
@@ -78,6 +80,13 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Export", meta=(LongPackageName))
 	FString ExportPath;
 
+	UPROPERTY()
+	FString SourceModelDigest;
+
+	/** Bake the authored size into the exported mesh and leave the runtime unit at identity scale. */
+	UPROPERTY(EditAnywhere, Category="Export")
+	bool bBakeRenderScale = false;
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Export")
 	TObjectPtr<UMassBattleAgentConfigDataAsset> ExportedUnit;
 
@@ -100,8 +109,4 @@ private:
 	void ApplyPreviewMaterial();
 	void RefreshSourcePreview();
 	friend class UMassBattleUnitMCPApi;
-	UPROPERTY(Instanced)
-	TObjectPtr<UMassBattleAgentConfigDataAsset> LastUpdatedSource;
-	UPROPERTY()
-	bool bHasUpdated = false;
 };

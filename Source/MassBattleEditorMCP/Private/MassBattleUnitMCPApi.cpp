@@ -1,11 +1,31 @@
 // Copyright (c) 2025-2026 Winyunq. All rights reserved.
 #include "MassBattleUnitMCPApi.h"
+#include "PropertyPathHelpers.h"
+#include "Serialization/ObjectAndNameAsStringProxyArchive.h"
+#include "Serialization/MemoryWriter.h"
+#include "MBSTSingleTurretEditorLibrary.h"
+#include "MBSTSingleTurretAsset.h"
+#include "MBSTSceneAnimInstance.h"
+#include "MBSTSingleTurretTypes.h"
+#include "InterchangeManager.h"
+#include "InterchangeProjectSettings.h"
+#include "InterchangeGenericAssetsPipeline.h"
+#include "InterchangeTranslatorBase.h"
+#include "InterchangeSceneNode.h"
+#include "Nodes/InterchangeBaseNodeContainer.h"
+#include "Components/ArrowComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Misc/SecureHash.h"
+#include "Animation/AnimSequence.h"
 #include "MaterialEditingLibrary.h"
 #include "MassBattleUnitSource.h"
+#include "Rendering/MassBattleSceneModel.h"
+#include "Components/ChildActorComponent.h"
 #include "AssetRegistry/AssetRegistryHelpers.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 
+#include "Animation/AnimSequence.h"
 #include "MassBattleATTDataAsset.h"
 #include "MassBattleATTBakeLibrary.h"
 #include "MassBattleFuncLibEd.h"
@@ -21,29 +41,41 @@
 #include "Engine/Engine.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshSocket.h"
 #include "HAL/FileManager.h"
+#include "Framework/Application/SlateApplication.h"
 #include "IAssetTools.h"
 #include "MassBattleEnums.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "MeshDescription.h"
 #include "NiagaraSystem.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraMeshRendererProperties.h"
+#include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "PreviewScene.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "MassBattleMCPBridge.h"
 #include "Editor.h"
 #include "ObjectTools.h"
 #include "Rendering/MassBattleAgentRenderer.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "JsonObjectConverter.h"
 #include "Serialization/JsonWriter.h"
+#include "StaticMeshAttributes.h"
+#include "StaticMeshCompiler.h"
+#include "StaticMeshOperations.h"
+#include "StaticMeshResources.h"
 #include "StructUtils/InstancedStruct.h"
+#include "UObject/StructOnScope.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #include "UObject/SoftObjectPath.h"
+#include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 
 DEFINE_LOG_CATEGORY(LogMassBattleUnitMCPApi);
@@ -250,11 +282,6 @@ static FString GetSavedRoot()
 	return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MassBattleEditorMCP"));
 }
 
-static FString GetPlanDir()
-{
-	return FPaths::Combine(GetSavedRoot(), TEXT("Plans"));
-}
-
 static FString GetAuditDir()
 {
 	return FPaths::Combine(GetSavedRoot(), TEXT("Audit"));
@@ -340,11 +367,6 @@ static TSharedPtr<FJsonObject> LoadUnitStyleConfig(const TSharedPtr<FJsonObject>
 
 	const FString FilePath = FindConfigFileById(GetUnitManagementStyleDir(), StyleId);
 	return FilePath.IsEmpty() ? nullptr : LoadJsonFileObject(FilePath);
-}
-
-static FString PlanPathFromId(const FString& PlanId)
-{
-	return FPaths::Combine(GetPlanDir(), PlanId + TEXT(".json"));
 }
 
 static FString GetObjectPathString(const UObject* Object)
@@ -480,125 +502,63 @@ static TArray<FAssetData> ScanUnitAssets(const TSharedPtr<FJsonObject>& Options)
 	return Assets;
 }
 
-static FProperty* FindPropertyBySegment(UStruct* Struct, const FString& Segment)
+static bool ResolvePropertyPath(UObject* Object, const FString& Path, FResolvedPropertyPath& Out)
 {
-	if (!Struct)
+	// MCP uses dotted array indices. UE uses Field[index].
+	TArray<FString> Parts;
+	Path.ParseIntoArray(Parts, TEXT("."), false);
+	for (int32 I = Parts.Num() - 1; I > 0; --I)
 	{
-		return nullptr;
+		if (!Parts[I].IsNumeric()) continue;
+		Parts[I - 1] += TEXT("[") + Parts[I] + TEXT("]");
+		Parts.RemoveAt(I);
 	}
-
-	if (FProperty* Exact = Struct->FindPropertyByName(FName(*Segment)))
+	Out.Error = FString::Printf(TEXT("Invalid unit property: %s"), *Path);
+	if (!Object || Path.IsEmpty() || Path.Contains(TEXT("[")) || Path.Contains(TEXT("-"))) return false;
+	FCachedPropertyPath Native(FString::Join(Parts, TEXT(".")));
+	if (!Native.Resolve(Object) || !Native.GetCachedAddress()) return false;
+	for (int32 I = 0; I < Native.GetNumSegments(); ++I)
 	{
-		return Exact;
-	}
-
-	for (TFieldIterator<FProperty> It(Struct); It; ++It)
-	{
-		if (It->GetName().Equals(Segment, ESearchCase::IgnoreCase))
+		const auto& Segment = Native.GetSegment(I);
+		FProperty* Field = CastField<FProperty>(Segment.GetField().ToField());
+		if (!Field) return false;
+		if (Segment.GetArrayIndex() != INDEX_NONE)
 		{
-			return *It;
+			auto* Array = CastField<FArrayProperty>(Field);
+			if (!Array) return false;
+			Field = Array->Inner;
 		}
+		if (I + 1 < Native.GetNumSegments() && !Field->IsA<FStructProperty>()) return false;
+		Out.Property = Field;
 	}
-	return nullptr;
+	Out.ValuePtr = Native.GetCachedAddress();
+	Out.Error.Reset();
+	return true;
 }
 
-static bool IsNumericSegment(const FString& Segment, int32& OutIndex)
+// Compare what UE saves, independent of shared-fragment pointer equality.
+static bool SameExportValue(const FResolvedPropertyPath& A, const FResolvedPropertyPath& B)
 {
-	if (Segment.IsNumeric())
+	if (A.Property != B.Property) return false;
+	auto Write = [](const FResolvedPropertyPath& Field, TArray<uint8>& Bytes)
 	{
-		OutIndex = FCString::Atoi(*Segment);
-		return true;
-	}
-	return false;
+		FMemoryWriter Writer(Bytes, true);
+		FObjectAndNameAsStringProxyArchive Archive(Writer, false);
+		FStructuredArchiveFromArchive Structured(Archive);
+		Field.Property->SerializeItem(Structured.GetSlot(), Field.ValuePtr, nullptr);
+		return !Archive.IsError();
+	};
+	TArray<uint8> Left, Right;
+	return Write(A, Left) && Write(B, Right) && Left == Right;
 }
 
-static bool ResolvePropertyPath(void* ContainerPtr, UStruct* ContainerStruct, const FString& Path, FResolvedPropertyPath& Out)
+static bool CopyUnitField(UObject* Source, UObject* Destination, const FString& Path)
 {
-	TArray<FString> Segments;
-	Path.ParseIntoArray(Segments, TEXT("."), true);
-	if (Segments.IsEmpty())
-	{
-		Out.Error = TEXT("Empty property path");
-		return false;
-	}
-
-	void* CurrentPtr = ContainerPtr;
-	UStruct* CurrentStruct = ContainerStruct;
-	for (int32 Index = 0; Index < Segments.Num(); ++Index)
-	{
-		const FString& Segment = Segments[Index];
-		FProperty* Property = FindPropertyBySegment(CurrentStruct, Segment);
-		if (!Property)
-		{
-			Out.Error = FString::Printf(TEXT("Property segment '%s' not found under %s"), *Segment, CurrentStruct ? *CurrentStruct->GetName() : TEXT("<none>"));
-			return false;
-		}
-
-		void* ValuePtr = Property->ContainerPtrToValuePtr<void>(CurrentPtr);
-		const bool bLast = Index == Segments.Num() - 1;
-		if (bLast)
-		{
-			Out.Property = Property;
-			Out.ValuePtr = ValuePtr;
-			return true;
-		}
-
-		if (FStructProperty* StructProperty = CastField<FStructProperty>(Property))
-		{
-			CurrentStruct = StructProperty->Struct;
-			CurrentPtr = ValuePtr;
-			continue;
-		}
-
-		if (FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property))
-		{
-			if (Index + 1 >= Segments.Num())
-			{
-				Out.Error = FString::Printf(TEXT("Array property '%s' requires an index"), *Segment);
-				return false;
-			}
-
-			int32 ArrayIndex = INDEX_NONE;
-			if (!IsNumericSegment(Segments[Index + 1], ArrayIndex))
-			{
-				Out.Error = FString::Printf(TEXT("Array property '%s' requires numeric index, got '%s'"), *Segment, *Segments[Index + 1]);
-				return false;
-			}
-
-			FScriptArrayHelper Helper(ArrayProperty, ValuePtr);
-			if (!Helper.IsValidIndex(ArrayIndex))
-			{
-				Out.Error = FString::Printf(TEXT("Array index %d is out of range for '%s'"), ArrayIndex, *Segment);
-				return false;
-			}
-
-			void* ElementPtr = Helper.GetRawPtr(ArrayIndex);
-			Index++;
-			const bool bArrayElementLast = Index == Segments.Num() - 1;
-			if (bArrayElementLast)
-			{
-				Out.Property = ArrayProperty->Inner;
-				Out.ValuePtr = ElementPtr;
-				return true;
-			}
-
-			if (FStructProperty* InnerStruct = CastField<FStructProperty>(ArrayProperty->Inner))
-			{
-				CurrentStruct = InnerStruct->Struct;
-				CurrentPtr = ElementPtr;
-				continue;
-			}
-
-			Out.Error = FString::Printf(TEXT("Array property '%s' element is not a struct"), *Segment);
-			return false;
-		}
-
-		Out.Error = FString::Printf(TEXT("Property '%s' is not a struct/array and cannot contain '%s'"), *Property->GetName(), *Segments[Index + 1]);
-		return false;
-	}
-
-	Out.Error = FString::Printf(TEXT("Unable to resolve property path: %s"), *Path);
-	return false;
+	FResolvedPropertyPath From, To;
+	if (!ResolvePropertyPath(Source, Path, From) || !ResolvePropertyPath(Destination, Path, To)
+		|| From.Property != To.Property) return false;
+	To.Property->CopyCompleteValue(To.ValuePtr, From.ValuePtr);
+	return true;
 }
 
 static FString ExportProperty(FProperty* Property, const void* ValuePtr)
@@ -616,7 +576,7 @@ static FString ExportProperty(FProperty* Property, const void* ValuePtr)
 static bool TryExportPath(UObject* Object, const FString& Path, FString& OutText)
 {
 	FResolvedPropertyPath Resolved;
-	if (!ResolvePropertyPath(Object, Object->GetClass(), Path, Resolved))
+	if (!ResolvePropertyPath(Object, Path, Resolved))
 	{
 		return false;
 	}
@@ -747,55 +707,36 @@ static bool ApplyJsonValueToProperty(FProperty* Property, void* ValuePtr, const 
 		return false;
 	}
 
-	if (FStructProperty* StructProperty = CastField<FStructProperty>(Property))
+	// MCP exposes fragments as {Struct, Value}. UE 5.8 uses _structType.
+	const auto Import = FJsonObjectConverter::CustomImportCallback::CreateLambda(
+		[&OutError](const TSharedPtr<FJsonValue>& Json, FProperty* Field, void* Dest)
+		{
+			const FStructProperty* Struct = CastField<FStructProperty>(Field);
+			if (!Struct || Struct->Struct != FInstancedStruct::StaticStruct() || Json->Type != EJson::Object)
+				return false;
+			const auto Object = Json->AsObject();
+			if (Object->HasField(TEXT("_structType"))) return false;
+			FString Type;
+			const TSharedPtr<FJsonObject>* Fields = nullptr;
+			if (!Object->TryGetStringField(TEXT("Struct"), Type) || !Object->TryGetObjectField(TEXT("Value"), Fields))
+			{
+				OutError = TEXT("Expected a typed fragment with object fields.");
+				return true;
+			}
+			auto Native = MakeShared<FJsonObject>();
+			Native->Values = (*Fields)->Values;
+			Native->SetStringField(TEXT("_structType"), Type);
+			if (!FJsonObjectConverter::JsonValueToUProperty(MakeShared<FJsonValueObject>(Native), Field, Dest))
+				OutError = FString::Printf(TEXT("Invalid fragment %s"), *Type);
+			return true;
+		});
+	FText Reason;
+	if (!FJsonObjectConverter::JsonValueToUProperty(Value, Property, ValuePtr, 0, 0, false, &Reason, &Import))
 	{
-		if (Value->Type != EJson::Object)
-		{
-			return ApplyImportText(Property, ValuePtr, JsonValueToImportText(Value), Owner, OutError);
-		}
-
-		const TSharedPtr<FJsonObject> Object = Value->AsObject();
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
-		{
-			FProperty* Child = FindPropertyBySegment(StructProperty->Struct, Pair.Key);
-			if (!Child)
-			{
-				OutError = FString::Printf(TEXT("Struct property '%s' has no field '%s'"), *StructProperty->GetName(), *Pair.Key);
-				return false;
-			}
-
-			void* ChildPtr = Child->ContainerPtrToValuePtr<void>(ValuePtr);
-			if (!ApplyJsonValueToProperty(Child, ChildPtr, Pair.Value, Owner, OutError))
-			{
-				return false;
-			}
-		}
-		return true;
+		OutError = Reason.IsEmpty() ? Property->GetName() : Reason.ToString();
+		return false;
 	}
-
-	if (FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property))
-	{
-		if (Value->Type != EJson::Array)
-		{
-			OutError = FString::Printf(TEXT("Array property '%s' requires a JSON array"), *ArrayProperty->GetName());
-			return false;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, ValuePtr);
-		Helper.EmptyValues();
-		const TArray<TSharedPtr<FJsonValue>>& Array = Value->AsArray();
-		for (const TSharedPtr<FJsonValue>& ElementValue : Array)
-		{
-			const int32 NewIndex = Helper.AddValue();
-			if (!ApplyJsonValueToProperty(ArrayProperty->Inner, Helper.GetRawPtr(NewIndex), ElementValue, Owner, OutError))
-			{
-				return false;
-			}
-		}
-		return true;
-	}
-
-	return ApplyImportText(Property, ValuePtr, JsonValueToImportText(Value), Owner, OutError);
+	return OutError.IsEmpty();
 }
 
 static FPatchPreview PreviewPatch(UObject* Object, const TSharedPtr<FJsonObject>& Patch)
@@ -820,7 +761,7 @@ static FPatchPreview PreviewPatch(UObject* Object, const TSharedPtr<FJsonObject>
 	}
 
 	FResolvedPropertyPath Resolved;
-	if (!ResolvePropertyPath(Object, Object->GetClass(), Preview.Path, Resolved))
+	if (!ResolvePropertyPath(Object, Preview.Path, Resolved))
 	{
 		Preview.Error = Resolved.Error;
 		return Preview;
@@ -857,7 +798,7 @@ static bool ApplyPatch(UObject* Object, const TSharedPtr<FJsonObject>& Patch, bo
 	}
 
 	FResolvedPropertyPath Resolved;
-	if (!ResolvePropertyPath(Object, Object->GetClass(), OutPreview.Path, Resolved))
+	if (!ResolvePropertyPath(Object, OutPreview.Path, Resolved))
 	{
 		OutPreview.Error = Resolved.Error;
 		return false;
@@ -905,6 +846,8 @@ static bool ApplyPatch(UObject* Object, const TSharedPtr<FJsonObject>& Patch, bo
 			OutPreview.Error = TEXT("set patch for an array property requires a JSON array value");
 			return false;
 		}
+		// A full replacement must not reuse initialized FInstancedStruct types by index.
+		FScriptArrayHelper(CastFieldChecked<FArrayProperty>(Resolved.Property), Resolved.ValuePtr).EmptyValues();
 		if (!ApplyJsonValueToProperty(Resolved.Property, Resolved.ValuePtr, Value, Object, Error))
 		{
 			OutPreview.Error = Error;
@@ -943,43 +886,9 @@ static TSharedPtr<FJsonValue> PropertyToJsonValue(FProperty* Property, const voi
 		return MakeShared<FJsonValueNull>();
 	}
 
-	if (FBoolProperty* Bool = CastField<FBoolProperty>(Property))
-	{
-		return MakeShared<FJsonValueBoolean>(Bool->GetPropertyValue(ValuePtr));
-	}
-	if (FStrProperty* StringProperty = CastField<FStrProperty>(Property))
-	{
-		return MakeShared<FJsonValueString>(StringProperty->GetPropertyValue(ValuePtr));
-	}
-	if (FNameProperty* NameProperty = CastField<FNameProperty>(Property))
-	{
-		return MakeShared<FJsonValueString>(NameProperty->GetPropertyValue(ValuePtr).ToString());
-	}
-	if (FTextProperty* TextProperty = CastField<FTextProperty>(Property))
-	{
-		return MakeShared<FJsonValueString>(TextProperty->GetPropertyValue(ValuePtr).ToString());
-	}
-	if (FEnumProperty* EnumProperty = CastField<FEnumProperty>(Property))
-	{
-		const int64 Raw = EnumProperty->GetUnderlyingProperty()->GetSignedIntPropertyValue(ValuePtr);
-		return MakeShared<FJsonValueString>(EnumProperty->GetEnum()->GetNameStringByValue(Raw));
-	}
-	if (FByteProperty* ByteProperty = CastField<FByteProperty>(Property))
-	{
-		if (ByteProperty->Enum)
-		{
-			return MakeShared<FJsonValueString>(ByteProperty->Enum->GetNameStringByValue(ByteProperty->GetPropertyValue(ValuePtr)));
-		}
-		return MakeShared<FJsonValueNumber>(ByteProperty->GetPropertyValue(ValuePtr));
-	}
-	if (FNumericProperty* Numeric = CastField<FNumericProperty>(Property))
-	{
-		if (Numeric->IsInteger())
-		{
-			return MakeShared<FJsonValueNumber>(static_cast<double>(Numeric->GetSignedIntPropertyValue(ValuePtr)));
-		}
-		return MakeShared<FJsonValueNumber>(Numeric->GetFloatingPointPropertyValue(ValuePtr));
-	}
+	if (Property->IsA<FBoolProperty>() || Property->IsA<FNumericProperty>() || Property->IsA<FEnumProperty>()
+		|| Property->IsA<FStrProperty>() || Property->IsA<FTextProperty>() || Property->IsA<FNameProperty>())
+		return FJsonObjectConverter::UPropertyToJsonValue(Property, ValuePtr);
 	if (FSoftObjectProperty* SoftObject = CastField<FSoftObjectProperty>(Property))
 	{
 		return MakeShared<FJsonValueString>(SoftObject->GetPropertyValue(ValuePtr).ToString());
@@ -1435,56 +1344,6 @@ static void AddRootsToJson(TSharedPtr<FJsonObject> Root, const TSharedPtr<FJsonO
 	Root->SetArrayField(TEXT("roots"), RootValues);
 }
 
-static TArray<TSharedPtr<FJsonObject>> GetPatchObjects(const TSharedPtr<FJsonObject>& PatchRoot)
-{
-	TArray<TSharedPtr<FJsonObject>> Patches;
-	for (const TSharedPtr<FJsonValue>& Value : ParseArrayField(PatchRoot, TEXT("patches")))
-	{
-		TSharedPtr<FJsonObject> Patch = Value->AsObject();
-		if (Patch.IsValid())
-		{
-			Patches.Add(Patch);
-		}
-	}
-	return Patches;
-}
-
-static bool SavePlan(const TSharedPtr<FJsonObject>& Plan, FString& OutPath, FString& OutError)
-{
-	IFileManager::Get().MakeDirectory(*GetPlanDir(), true);
-	FString PlanId;
-	Plan->TryGetStringField(TEXT("plan_id"), PlanId);
-	if (PlanId.IsEmpty())
-	{
-		OutError = TEXT("Plan is missing plan_id");
-		return false;
-	}
-	OutPath = PlanPathFromId(PlanId);
-	if (!FFileHelper::SaveStringToFile(ToJsonString(Plan), *OutPath))
-	{
-		OutError = FString::Printf(TEXT("Failed to save plan: %s"), *OutPath);
-		return false;
-	}
-	return true;
-}
-
-static TSharedPtr<FJsonObject> LoadPlan(const FString& PlanId, FString& OutError)
-{
-	FString PlanJson;
-	const FString Path = PlanPathFromId(PlanId);
-	if (!FFileHelper::LoadFileToString(PlanJson, *Path))
-	{
-		OutError = FString::Printf(TEXT("Failed to load plan: %s"), *Path);
-		return nullptr;
-	}
-	TSharedPtr<FJsonObject> Plan = ParseObject(PlanJson);
-	if (!Plan.IsValid())
-	{
-		OutError = FString::Printf(TEXT("Failed to parse plan: %s"), *Path);
-	}
-	return Plan;
-}
-
 static bool SaveAsset(UObject* Asset, FString& OutError)
 {
 	if (AMassBattleUnitSource* Source = Asset ? Asset->GetTypedOuter<AMassBattleUnitSource>() : nullptr)
@@ -1552,7 +1411,7 @@ static UObject* DuplicateAsset(const FString& SourcePath, const FString& NewAsse
 	return NewAsset;
 }
 
-static FString ResolveDefaultUnitTemplatePath(FString& OutError)
+static TSharedPtr<FJsonObject> LoadUnitAuthoringDefaults(FString& OutError)
 {
 	const FString StylePath = FPaths::Combine(
 		FPaths::ProjectPluginsDir(),
@@ -1565,25 +1424,31 @@ static FString ResolveDefaultUnitTemplatePath(FString& OutError)
 	if (!FFileHelper::LoadFileToString(JsonText, *StylePath))
 	{
 		OutError = FString::Printf(TEXT("Failed to read default unit style profile: %s"), *StylePath);
-		return FString();
+		return nullptr;
 	}
 
 	TSharedPtr<FJsonObject> Style = ParseObject(JsonText);
 	if (!Style.IsValid())
 	{
 		OutError = FString::Printf(TEXT("Default unit style profile is not valid JSON: %s"), *StylePath);
-		return FString();
+		return nullptr;
 	}
 
 	const TSharedPtr<FJsonObject>* AuthoringDefaults = nullptr;
 	if (!Style->TryGetObjectField(TEXT("authoring_defaults"), AuthoringDefaults) || !AuthoringDefaults || !AuthoringDefaults->IsValid())
 	{
-		OutError = TEXT("Default unit style profile does not define authoring_defaults.default_unit_template");
-		return FString();
+		OutError = TEXT("Default unit style profile does not define authoring_defaults");
+		return nullptr;
 	}
+	return *AuthoringDefaults;
+}
 
+static FString ResolveDefaultUnitTemplatePath(FString& OutError)
+{
+	const TSharedPtr<FJsonObject> AuthoringDefaults = LoadUnitAuthoringDefaults(OutError);
+	if (!AuthoringDefaults) return FString();
 	FString TemplatePath;
-	(*AuthoringDefaults)->TryGetStringField(TEXT("default_unit_template"), TemplatePath);
+	AuthoringDefaults->TryGetStringField(TEXT("default_unit_template"), TemplatePath);
 	if (TemplatePath.IsEmpty())
 	{
 		OutError = TEXT("Default unit template is not configured. Set authoring_defaults.default_unit_template or pass template_unit.");
@@ -1635,42 +1500,6 @@ static bool ResolveCreateTarget(const TSharedPtr<FJsonObject>& Spec, FString& Ou
 	OutPackagePath = ParentPath;
 	OutUnitPath = OutPackagePath / OutAssetName + TEXT(".") + OutAssetName;
 	return true;
-}
-
-static TSharedPtr<FJsonObject> BuildPlanBase(const FString& Type)
-{
-	TSharedPtr<FJsonObject> Plan = MakeShared<FJsonObject>();
-	Plan->SetStringField(TEXT("plan_id"), FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens));
-	Plan->SetStringField(TEXT("type"), Type);
-	Plan->SetStringField(TEXT("created_utc"), FDateTime::UtcNow().ToIso8601());
-	Plan->SetStringField(TEXT("risk_model"), TEXT("Diff-only until MCP_UnitApplyPlan is called. Runtime entities are not migrated by this MVP."));
-	return Plan;
-}
-
-static TArray<TSharedPtr<FJsonValue>> BuildPatchDiffArray(UObject* Target, const TArray<TSharedPtr<FJsonObject>>& Patches, bool& bHasError)
-{
-	TArray<TSharedPtr<FJsonValue>> DiffArray;
-	bHasError = false;
-	for (const TSharedPtr<FJsonObject>& Patch : Patches)
-	{
-		const FPatchPreview Preview = PreviewPatch(Target, Patch);
-		if (!Preview.Error.IsEmpty())
-		{
-			bHasError = true;
-		}
-		DiffArray.Add(MakeShared<FJsonValueObject>(PatchPreviewToJson(Preview)));
-	}
-	return DiffArray;
-}
-
-static TArray<TSharedPtr<FJsonValue>> CopyPatchesToJsonValues(const TArray<TSharedPtr<FJsonObject>>& Patches)
-{
-	TArray<TSharedPtr<FJsonValue>> Values;
-	for (const TSharedPtr<FJsonObject>& Patch : Patches)
-	{
-		Values.Add(MakeShared<FJsonValueObject>(Patch));
-	}
-	return Values;
 }
 
 static void AddMergeError(TArray<TSharedPtr<FJsonValue>>& Errors, const FString& Path, const FString& Message)
@@ -1769,10 +1598,10 @@ static TSharedPtr<FJsonValue> CloneJsonValue(const TSharedPtr<FJsonValue>& Value
 	return Value;
 }
 
-static void AddSetPatchForMerge(UObject* Target, const FString& Path, const TSharedPtr<FJsonValue>& Value, const TSharedPtr<FJsonObject>& Options, TArray<TSharedPtr<FJsonObject>>& Patches, TArray<TSharedPtr<FJsonValue>>& Errors, UObject* ChangedSource = nullptr)
+static void AddSetPatchForMerge(UObject* Target, const FString& Path, const TSharedPtr<FJsonValue>& Value, const TSharedPtr<FJsonObject>& Options, TArray<TSharedPtr<FJsonObject>>& Patches, TArray<TSharedPtr<FJsonValue>>& Errors)
 {
 	FResolvedPropertyPath Resolved;
-	if (!ResolvePropertyPath(Target, Target ? Target->GetClass() : nullptr, Path, Resolved))
+	if (!ResolvePropertyPath(Target, Path, Resolved))
 	{
 		AddMergeError(Errors, Path, Resolved.Error);
 		return;
@@ -1788,16 +1617,6 @@ static void AddSetPatchForMerge(UObject* Target, const FString& Path, const TSha
 	Patch->SetStringField(TEXT("path"), Path);
 	Patch->SetStringField(TEXT("op"), TEXT("set"));
 	Patch->SetField(TEXT("value"), CloneJsonValue(Value));
-	if (ChangedSource)
-	{
-		FResolvedPropertyPath Current;
-		if (!ResolvePropertyPath(ChangedSource, ChangedSource->GetClass(), Path, Current))
-		{
-			AddMergeError(Errors, Path, Current.Error);
-			return;
-		}
-		if (Resolved.Property->Identical(Resolved.ValuePtr, Current.ValuePtr, PPF_None)) return;
-	}
 	if (bIncludeExpectedBefore)
 	{
 		Patch->SetStringField(TEXT("expected_before"), ExportProperty(Resolved.Property, Resolved.ValuePtr));
@@ -1808,7 +1627,7 @@ static void AddSetPatchForMerge(UObject* Target, const FString& Path, const TSha
 static void AddAppendPatchForMerge(UObject* Target, const FString& Path, const TSharedPtr<FJsonValue>& Value, const TSharedPtr<FJsonObject>& Options, TArray<TSharedPtr<FJsonObject>>& Patches, TArray<TSharedPtr<FJsonValue>>& Errors)
 {
 	FResolvedPropertyPath Resolved;
-	if (!ResolvePropertyPath(Target, Target ? Target->GetClass() : nullptr, Path, Resolved))
+	if (!ResolvePropertyPath(Target, Path, Resolved))
 	{
 		AddMergeError(Errors, Path, Resolved.Error);
 		return;
@@ -1828,133 +1647,7 @@ static void AddAppendPatchForMerge(UObject* Target, const FString& Path, const T
 	Patches.Add(Patch);
 }
 
-static void FlattenMergeValue(UObject* Target, const UObject* DefaultObject, const FString& Path, const TSharedPtr<FJsonValue>& Value, const TSharedPtr<FJsonObject>& Options, TArray<TSharedPtr<FJsonObject>>& Patches, TArray<TSharedPtr<FJsonValue>>& Errors, UObject* ChangedSource = nullptr)
-{
-	if (!Target || Path.IsEmpty())
-	{
-		AddMergeError(Errors, Path, TEXT("Invalid merge target or empty path"));
-		return;
-	}
-
-	FResolvedPropertyPath Resolved;
-	if (!ResolvePropertyPath(Target, Target->GetClass(), Path, Resolved))
-	{
-		AddMergeError(Errors, Path, Resolved.Error);
-		return;
-	}
-
-	if (!Value.IsValid() || Value->Type == EJson::Null)
-	{
-		bool bNullResets = false;
-		if (Options.IsValid() && (Options->TryGetBoolField(TEXT("null_resets"), bNullResets) || Options->TryGetBoolField(TEXT("null_deletes"), bNullResets)) && bNullResets)
-		{
-			FResolvedPropertyPath DefaultResolved;
-			if (DefaultObject && ResolvePropertyPath(const_cast<UObject*>(DefaultObject), DefaultObject->GetClass(), Path, DefaultResolved))
-			{
-				AddSetPatchForMerge(Target, Path, PropertyToJsonValue(DefaultResolved.Property, DefaultResolved.ValuePtr, MaxPropertyDepth), Options, Patches, Errors, ChangedSource);
-			}
-			else
-			{
-				AddMergeError(Errors, Path, TEXT("Cannot reset null value because the default property path was not resolved"));
-			}
-		}
-		else
-		{
-			AddMergeError(Errors, Path, TEXT("Null merge values are ignored by default; pass null_resets=true to reset to class defaults"));
-		}
-		return;
-	}
-
-	if (Value->Type == EJson::Object)
-	{
-		const TSharedPtr<FJsonObject> Object = Value->AsObject();
-		if (FStructProperty* StructProperty = CastField<FStructProperty>(Resolved.Property))
-		{
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
-			{
-				FlattenMergeValue(Target, DefaultObject, Path + TEXT(".") + Pair.Key, Pair.Value, Options, Patches, Errors, ChangedSource);
-			}
-			return;
-		}
-
-		if (FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Resolved.Property))
-		{
-			AddMergeError(Errors, Path, FString::Printf(TEXT("Array property '%s' requires a JSON array for indexed union merge"), *ArrayProperty->GetName()));
-			return;
-		}
-
-		AddMergeError(Errors, Path, TEXT("Object value can only be merged into a struct property"));
-		return;
-	}
-
-	if (Value->Type == EJson::Array)
-	{
-		FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Resolved.Property);
-		if (!ArrayProperty)
-		{
-			AddMergeError(Errors, Path, TEXT("Array value can only be merged into an array property"));
-			return;
-		}
-
-		bool bReplaceArrays = false;
-		if (Options.IsValid())
-		{
-			Options->TryGetBoolField(TEXT("replace_arrays"), bReplaceArrays);
-			Options->TryGetBoolField(TEXT("replace_array_values"), bReplaceArrays);
-		}
-		if (bReplaceArrays)
-		{
-			// Union merge remains the default. Explicit replacement is required for
-			// authoritative manifests that need to remove inherited template entries,
-			// including clearing Attack.SpawnProjectile with an empty JSON array.
-			AddSetPatchForMerge(Target, Path, Value, Options, Patches, Errors, ChangedSource);
-			return;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Resolved.ValuePtr);
-		const TArray<TSharedPtr<FJsonValue>>& Array = Value->AsArray();
-		bool bAppendArrays = true;
-		if (Options.IsValid())
-		{
-			Options->TryGetBoolField(TEXT("append_arrays"), bAppendArrays);
-			Options->TryGetBoolField(TEXT("allow_array_append"), bAppendArrays);
-		}
-		for (int32 Index = 0; Index < Array.Num(); ++Index)
-		{
-			const FString IndexPath = FString::Printf(TEXT("%s.%d"), *Path, Index);
-			const TSharedPtr<FJsonValue>& ElementValue = Array[Index];
-			if (!Helper.IsValidIndex(Index))
-			{
-				if (bAppendArrays && Index >= Helper.Num())
-				{
-					AddAppendPatchForMerge(Target, Path, ElementValue, Options, Patches, Errors);
-				}
-				else
-				{
-					AddMergeError(Errors, IndexPath, TEXT("Union merge array index is out of range and append_arrays=false"));
-				}
-				continue;
-			}
-
-			if (ElementValue.IsValid() && ElementValue->Type == EJson::Object && CastField<FStructProperty>(ArrayProperty->Inner))
-			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : ElementValue->AsObject()->Values)
-				{
-					FlattenMergeValue(Target, DefaultObject, IndexPath + TEXT(".") + Pair.Key, Pair.Value, Options, Patches, Errors, ChangedSource);
-				}
-			}
-			else
-			{
-				AddSetPatchForMerge(Target, IndexPath, ElementValue, Options, Patches, Errors, ChangedSource);
-			}
-		}
-		return;
-	}
-
-	AddSetPatchForMerge(Target, Path, Value, Options, Patches, Errors, ChangedSource);
-}
-
-static TArray<TSharedPtr<FJsonObject>> BuildUnionMergePatches(UMassBattleAgentConfigDataAsset* Unit, const TSharedPtr<FJsonObject>& MergeRoot, const TSharedPtr<FJsonObject>& Options, TArray<TSharedPtr<FJsonValue>>& Errors, UObject* ChangedSource = nullptr)
+static TArray<TSharedPtr<FJsonObject>> BuildUnionMergePatches(UMassBattleAgentConfigDataAsset* Unit, const TSharedPtr<FJsonObject>& MergeRoot, const TSharedPtr<FJsonObject>& Options, TArray<TSharedPtr<FJsonValue>>& Errors)
 {
 	TArray<TSharedPtr<FJsonObject>> Patches;
 	FString Error;
@@ -1965,16 +1658,54 @@ static TArray<TSharedPtr<FJsonObject>> BuildUnionMergePatches(UMassBattleAgentCo
 		return Patches;
 	}
 
-	const UMassBattleAgentConfigDataAsset* DefaultUnit = GetDefault<UMassBattleAgentConfigDataAsset>();
+	bool bReplace = false, bAppend = true, bReset = false;
+	if (Options)
+	{
+		Options->TryGetBoolField(TEXT("replace_arrays"), bReplace);
+		Options->TryGetBoolField(TEXT("append_arrays"), bAppend);
+		Options->TryGetBoolField(TEXT("null_resets"), bReset);
+	}
+	TArray<TPair<FString, TSharedPtr<FJsonValue>>> Pending;
 	for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : DataObject->Values)
 	{
 		FString RoleError;
-		if (!IsWritableTopLevelField(Pair.Key, Options, RoleError))
+		if (IsWritableTopLevelField(Pair.Key, Options, RoleError)) Pending.Add(Pair);
+		else AddMergeError(Errors, Pair.Key, RoleError);
+	}
+	for (int32 I = 0; I < Pending.Num(); ++I)
+	{
+		const auto [Path, Value] = Pending[I];
+		FResolvedPropertyPath Field;
+		if (!ResolvePropertyPath(Unit, Path, Field))
 		{
-			AddMergeError(Errors, Pair.Key, RoleError);
+			AddMergeError(Errors, Path, Field.Error);
 			continue;
 		}
-		FlattenMergeValue(Unit, DefaultUnit, Pair.Key, Pair.Value, Options, Patches, Errors, ChangedSource);
+		if (Value->Type == EJson::Object && Field.Property->IsA<FStructProperty>())
+		{
+			for (const TPair<FString, TSharedPtr<FJsonValue>>& Child : Value->AsObject()->Values)
+				Pending.Emplace(Path + TEXT(".") + Child.Key, Child.Value);
+		}
+		else if (Value->Type == EJson::Array && !bReplace && Field.Property->IsA<FArrayProperty>())
+		{
+			FScriptArrayHelper Array(CastFieldChecked<FArrayProperty>(Field.Property), Field.ValuePtr);
+			int32 Index = 0;
+			for (const auto& Child : Value->AsArray())
+			{
+				if (Array.IsValidIndex(Index)) Pending.Emplace(Path + TEXT(".") + FString::FromInt(Index), Child);
+				else if (bAppend) AddAppendPatchForMerge(Unit, Path, Child, Options, Patches, Errors);
+				else AddMergeError(Errors, Path, TEXT("Array append disabled"));
+				++Index;
+			}
+		}
+		else if (Value->IsNull())
+		{
+			FResolvedPropertyPath Default;
+			if (bReset && ResolvePropertyPath(Unit->GetClass()->GetDefaultObject(), Path, Default))
+				AddSetPatchForMerge(Unit, Path, PropertyToJsonValue(Default.Property, Default.ValuePtr, MaxPropertyDepth), Options, Patches, Errors);
+			else AddMergeError(Errors, Path, TEXT("Cannot reset field without null_resets and a class default"));
+		}
+		else AddSetPatchForMerge(Unit, Path, Value, Options, Patches, Errors);
 	}
 	return Patches;
 }
@@ -2015,16 +1746,16 @@ static FString NormalizeDeleteMode(const TSharedPtr<FJsonObject>& Options)
 	return Mode == TEXT("hard") ? TEXT("hard") : TEXT("soft");
 }
 
-static bool ApplyDeletePlan(const TSharedPtr<FJsonObject>& Plan, const FString& PlanId, TSharedPtr<FJsonObject>& OutRoot, FString& OutError)
+static bool DeleteUnitAssets(const TSharedPtr<FJsonObject>& DeleteRequest, TSharedPtr<FJsonObject>& OutRoot, FString& OutError)
 {
 	FString TargetPath;
 	FString DeleteMode = TEXT("soft");
 	bool bForce = false;
-	Plan->TryGetStringField(TEXT("target_path"), TargetPath);
-	Plan->TryGetStringField(TEXT("delete_mode"), DeleteMode);
-	Plan->TryGetBoolField(TEXT("force"), bForce);
+	DeleteRequest->TryGetStringField(TEXT("target_path"), TargetPath);
+	DeleteRequest->TryGetStringField(TEXT("delete_mode"), DeleteMode);
+	DeleteRequest->TryGetBoolField(TEXT("force"), bForce);
 	bool bDeleteExported = false;
-	Plan->TryGetBoolField(TEXT("delete_exported_unit"), bDeleteExported);
+	DeleteRequest->TryGetBoolField(TEXT("delete_exported_unit"), bDeleteExported);
 
 	UMassBattleAgentConfigDataAsset* Unit = LoadUnit(TargetPath, OutError);
 	if (!Unit)
@@ -2038,12 +1769,11 @@ static bool ApplyDeletePlan(const TSharedPtr<FJsonObject>& Plan, const FString& 
 	if (Source && bDeleteExported) Referencers.Append(BuildReferencerJson(Source->ExportedUnit, DeleteTarget));
 	if (DeleteMode == TEXT("hard") && !bForce && !Referencers.IsEmpty())
 	{
-		OutError = TEXT("Deletion blocked: assets have external referencers. Refresh the delete plan.");
+		OutError = TEXT("Deletion blocked: assets have external referencers. Check the current referencers.");
 		return false;
 	}
 	TSharedPtr<FJsonObject> Audit = MakeShared<FJsonObject>();
 	Audit->SetStringField(TEXT("timestamp_utc"), FDateTime::UtcNow().ToIso8601());
-	Audit->SetStringField(TEXT("plan_id"), PlanId);
 	Audit->SetStringField(TEXT("type"), TEXT("delete_unit"));
 	Audit->SetStringField(TEXT("asset_path"), Unit->GetPathName());
 	Audit->SetStringField(TEXT("delete_mode"), DeleteMode);
@@ -2084,11 +1814,11 @@ static bool ApplyDeletePlan(const TSharedPtr<FJsonObject>& Plan, const FString& 
 
 	FString TrashPackagePath;
 	FString TrashAssetName;
-	Plan->TryGetStringField(TEXT("trash_package_path"), TrashPackagePath);
-	Plan->TryGetStringField(TEXT("trash_asset_name"), TrashAssetName);
+	DeleteRequest->TryGetStringField(TEXT("trash_package_path"), TrashPackagePath);
+	DeleteRequest->TryGetStringField(TEXT("trash_asset_name"), TrashAssetName);
 	if (TrashPackagePath.IsEmpty() || TrashAssetName.IsEmpty())
 	{
-		OutError = TEXT("Soft delete plan is missing trash_package_path or trash_asset_name");
+		OutError = TEXT("Soft delete is missing trash_package_path or trash_asset_name");
 		return false;
 	}
 
@@ -2246,14 +1976,523 @@ FString UMassBattleUnitMCPApi::DestroySourceUnit(AMassBattleUnitSource* Source)
 	const TSharedPtr<FJsonObject> Response = ParseObject(Result);
 	if (!Response.IsValid() || !Response->GetBoolField(TEXT("success")))
 		Source->ExportedUnit = Exported;
-	else Source->bHasUpdated = false;
 	Source->LastReport = Result;
 	Source->MarkPackageDirty();
 	if (!SaveAsset(Source->GetSourceAsset(), Error)) return MakeErrorJson(Error);
 	return Result;
 }
 
-FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool bSaveAssets, bool bRebakeVAT)
+// Release glTF uses +Z forward, +Y up. Interchange maps these to UE +Y and +Z.
+// Express the imported scene in the unit's +X forward, +Z up frame once.
+static FTransform ReleaseToUnitSpace()
+{
+	return FTransform(FQuat::FindBetweenNormals(FVector::RightVector, FVector::ForwardVector));
+}
+
+static FString UnitSceneFolder(const AMassBattleUnitSource* Source, const FString& Digest)
+{
+	return FPackageName::GetLongPackagePath(Source->ExportPath) / TEXT("Model") / TEXT("XForward") / Digest;
+}
+
+static bool IsSourceModelCurrent(AMassBattleUnitSource* Source, const FString& Digest)
+{
+	if (!Source->Model->GetChildActorClass() || !Source->UnitData || !Source->ExportedUnit) return false;
+	const auto* SceneBP = Cast<UBlueprint>(Source->Model->GetChildActorClass()->ClassGeneratedBy);
+	if (!SceneBP || !SceneBP->SimpleConstructionScript->FindSCSNode(TEXT("ModelSpace"))) return false;
+	if (!Source->Model->GetRelativeTransform().Equals(FTransform::Identity) ||
+		Source->Body->GetStaticMesh() || Source->Turret->GetStaticMesh() || Source->Barrel->GetStaticMesh()) return false;
+	auto* BP = CastChecked<UBlueprint>(Source->GetSourceAsset());
+	for (auto* Node : BP->SimpleConstructionScript->GetAllNodes())
+		if (Node->ComponentTemplate->IsA<UMeshComponent>()) return false;
+	return Source->SourceModelDigest == Digest &&
+		Source->Model->GetChildActorClass()->GetOutermost()->GetName() == (UnitSceneFolder(Source, Digest) / TEXT("BP_Scene")) &&
+		Source->UnitData->Visualize.Transform.GetRotation().IsIdentity() &&
+		Source->ExportedUnit->Visualize.Transform.GetRotation().IsIdentity() &&
+		FSoftObjectPath(Source->Model->GetChildActorClass().Get()) == Source->UnitData->Visualize.SoftBindingActorClass.ToSoftObjectPath() &&
+		!Source->UnitData->Visualize.SoftBindingActorClass.IsNull() &&
+		Source->UnitData->Visualize.SoftBindingActorClass == Source->ExportedUnit->Visualize.SoftBindingActorClass;
+}
+
+static FInstancedStruct* FindSingleTurret(UMassBattleAgentConfigDataAsset& Unit)
+{
+	return Unit.ExtraData.MutableSharedFragments.FindByPredicate([](const FInstancedStruct& Entry)
+	{
+		return Entry.GetScriptStruct() == FMBSTSingleTurretShared::StaticStruct();
+	});
+}
+
+static bool NeedsStaticVATDefault(UMaterialInstanceConstant* Material, int32 UVChannels)
+{
+	const auto IsEnabled = [Material](FName Parameter)
+	{
+		return UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(Material, Parameter)
+			|| UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(Material, Parameter, EMaterialParameterAssociation::LayerParameter);
+	};
+	if (!IsEnabled(TEXT("UseVAT"))) return false;
+	if (UVChannels == 0) return true;
+
+	const bool bIsCSBase = Material->GetBaseMaterial()
+		&& Material->GetBaseMaterial()->GetName().Contains(TEXT("M_VATMaster_CS"));
+
+	const FName LookupUVs[] = { MassBattleATTParamNames::UseUV0, MassBattleATTParamNames::UseUV1,
+		MassBattleATTParamNames::UseUV2, MassBattleATTParamNames::UseUV3 };
+	bool bHasLookupSelection = false;
+	for (int32 Channel = 0; Channel < UE_ARRAY_COUNT(LookupUVs); ++Channel)
+	{
+		if (!IsEnabled(LookupUVs[Channel])) continue;
+		bHasLookupSelection = true;
+		if (Channel >= UVChannels) return true;
+	}
+	if (!bHasLookupSelection && UVChannels < 2)
+	{
+		return true;
+	}
+
+	if (!bIsCSBase)
+	{
+		auto HasRealTex = [Material](const FName TexName) -> bool
+		{
+			for (const FMaterialParameterInfo& Info : {
+				FMaterialParameterInfo(TexName, EMaterialParameterAssociation::GlobalParameter),
+				FMaterialParameterInfo(TexName, EMaterialParameterAssociation::LayerParameter, 0) })
+			{
+				UTexture* Tex = nullptr;
+				if (Material->GetTextureParameterValue(Info, Tex) && Tex)
+				{
+					const FString Path = Tex->GetPathName();
+					if (!Path.Contains(TEXT("DefaultTexture")) && !Path.Contains(TEXT("Tex_PlaceHolder")))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+		if (!HasRealTex(MassBattleATTParamNames::BonePositionTexture)
+			&& !HasRealTex(MassBattleATTParamNames::VertexPositionTexture)
+			&& !HasRealTex(TEXT("PositionTexture")))
+		{
+			return true;
+		}
+
+		bool bNonZeroSizeBBox = false;
+		for (const FMaterialParameterInfo& Info : {
+			FMaterialParameterInfo(MassBattleATTParamNames::SizeBBox, EMaterialParameterAssociation::GlobalParameter),
+			FMaterialParameterInfo(MassBattleATTParamNames::SizeBBox, EMaterialParameterAssociation::LayerParameter, 0) })
+		{
+			FLinearColor Size = FLinearColor::Black;
+			if (Material->GetVectorParameterValue(Info, Size))
+			{
+				if (FMath::Abs(Size.R) >= 1e-6f || FMath::Abs(Size.G) >= 1e-6f || FMath::Abs(Size.B) >= 1e-6f)
+				{
+					bNonZeroSizeBBox = true;
+					break;
+				}
+			}
+		}
+		if (!bNonZeroSizeBBox)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+// Values projected into a baked renderer are expressed in different units on the BP.
+static bool IsRenderInput(const FString& Path)
+{
+	return Path == TEXT("Scaling.Scale") || Path == TEXT("Visualize.RendererClass")
+		|| Path.StartsWith(TEXT("Visualize.Transform")) || Path == TEXT("Collider.Radius") || Path == TEXT("Collider.Height");
+}
+
+static bool BakeSourceRenderScale(UMassBattleAgentConfigDataAsset& Unit, const FString& Destination, TSet<FString>* Changes,
+	TArray<UObject*>& AssetsToSave, FString& Error)
+{
+	const float UnitScale = Unit.Scaling.Scale;
+	const FVector3f RenderScale = Unit.Visualize.Transform.GetScale3D() * UnitScale;
+	const bool bIdentityScale = UnitScale == 1.0f && RenderScale == FVector3f::OneVector;
+	if (!FMath::IsFinite(UnitScale) || UnitScale <= 0.0f || RenderScale.ContainsNaN()
+		|| RenderScale.X <= 0.0 || !RenderScale.IsUniform())
+	{
+		Error = TEXT("Baking render scale requires a positive uniform scale.");
+		return false;
+	}
+
+	UClass* SourceClass = Unit.Visualize.RendererClass.LoadSynchronous();
+	UBlueprint* SourceBlueprint = SourceClass ? Cast<UBlueprint>(SourceClass->ClassGeneratedBy) : nullptr;
+	const AMassBattleAgentRenderer* SourceRenderer = SourceClass ? SourceClass->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
+	UStaticMesh* SourceMesh = SourceRenderer ? SourceRenderer->AgentMesh.Get() : nullptr;
+	const FMeshDescription* SourceLOD = SourceMesh ? SourceMesh->GetMeshDescription(0) : nullptr;
+	if (!SourceBlueprint || !SourceLOD)
+	{
+		if (bIdentityScale) return true;
+		Error = TEXT("Baking render scale requires a renderer Blueprint with editable mesh geometry.");
+		return false;
+	}
+
+	const int32 UVChannels = FStaticMeshConstAttributes(*SourceLOD).GetVertexInstanceUVs().GetNumChannels();
+	TSet<UMaterialInstanceConstant*> StaticVATMaterials;
+	for (const FStaticMaterial& Slot : SourceMesh->GetStaticMaterials())
+	{
+		if (UMaterialInstanceConstant* Material = Cast<UMaterialInstanceConstant>(Slot.MaterialInterface))
+		{
+			if (NeedsStaticVATDefault(Material, UVChannels)) StaticVATMaterials.Add(Material);
+		}
+	}
+	if (bIdentityScale && StaticVATMaterials.IsEmpty()) return true;
+
+	const FString RendererPackage = SourceBlueprint->GetOutermost()->GetName();
+	// English unit folders own their outputs. Reuse them regardless of source name or scale.
+	const bool bUnitFolder = Destination.StartsWith(TEXT("/Game/Unit/")) && Destination.EndsWith(TEXT("/Unit"));
+	const FString Folder = FPackageName::GetLongPackagePath(Destination);
+	const bool bShared = bUnitFolder && RendererPackage == Folder / TEXT("Renderer");
+	const FString Name = FPackageName::GetShortName(Destination);
+	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get();
+	auto FindOrDuplicate = [&](UObject* Original, const FString& Suffix) -> UObject*
+	{
+		FString AssetName = Name + Suffix;
+		if (bUnitFolder)
+		{
+			if (Original == SourceMesh) AssetName = bShared ? TEXT("SM_Baked") : TEXT("SM");
+			else if (Original == SourceBlueprint) AssetName = bShared ? TEXT("Renderer_Baked") : TEXT("Renderer");
+			else AssetName = TEXT("MI") + Suffix;
+		}
+		UObject* Existing = LoadObject<UObject>(nullptr, *(Folder / AssetName + TEXT(".") + AssetName));
+		return Existing ? Existing : AssetTools.DuplicateAsset(AssetName, Folder, Original);
+	};
+
+	UStaticMesh* Mesh = Cast<UStaticMesh>(FindOrDuplicate(SourceMesh, TEXT("_BakedScaleMesh")));
+	UBlueprint* RendererBlueprint = Cast<UBlueprint>(FindOrDuplicate(SourceBlueprint, TEXT("_BakedScaleRenderer")));
+	AMassBattleAgentRenderer* Renderer = RendererBlueprint && RendererBlueprint->GeneratedClass
+		? RendererBlueprint->GeneratedClass->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
+	if (!Mesh || Mesh == SourceMesh || !Renderer || Renderer == SourceRenderer)
+	{
+		Error = TEXT("Could not create the baked mesh and renderer outputs.");
+		return false;
+	}
+
+	const double Scale = RenderScale.X;
+	Mesh->Modify();
+	auto ScaleDescription = [Scale](const FMeshDescription& Input)
+	{
+		FMeshDescription Output(Input);
+		FStaticMeshOperations::ApplyTransform(Output, FTransform(FQuat::Identity, FVector::ZeroVector, FVector(Scale)));
+		return Output;
+	};
+	Mesh->SetNumSourceModels(SourceMesh->GetNumSourceModels());
+	for (int32 LOD = 0; LOD < SourceMesh->GetNumSourceModels(); ++LOD)
+	{
+		const FStaticMeshSourceModel& Input = SourceMesh->GetSourceModel(LOD);
+		FStaticMeshSourceModel& Output = Mesh->GetSourceModel(LOD);
+		Output.BuildSettings = Input.BuildSettings;
+		Output.ReductionSettings = Input.ReductionSettings;
+		Output.ScreenSize = Input.ScreenSize;
+		if (const FMeshDescription* Description = SourceMesh->GetMeshDescription(LOD))
+		{
+			Mesh->CreateMeshDescription(LOD, ScaleDescription(*Description));
+			Mesh->CommitMeshDescription(LOD);
+		}
+		else
+		{
+			Mesh->ClearMeshDescription(LOD);
+		}
+	}
+	if (const FMeshDescription* HiRes = SourceMesh->GetHiResMeshDescription())
+	{
+		Mesh->GetHiResSourceModel().BuildSettings = SourceMesh->GetHiResSourceModel().BuildSettings;
+		Mesh->CreateHiResMeshDescription(ScaleDescription(*HiRes));
+		Mesh->CommitHiResMeshDescription();
+	}
+	Mesh->SetPositiveBoundsExtension(SourceMesh->GetPositiveBoundsExtension() * Scale);
+	Mesh->SetNegativeBoundsExtension(SourceMesh->GetNegativeBoundsExtension() * Scale);
+	if (const UBodySetup* SourceBody = SourceMesh->GetBodySetup())
+	{
+		UBodySetup* Body = DuplicateObject<UBodySetup>(SourceBody, Mesh);
+		Body->RescaleSimpleCollision(SourceBody->BuildScale3D * Scale);
+		Body->InvalidatePhysicsData();
+		Mesh->SetBodySetup(Body);
+	}
+	Mesh->Sockets.Reset();
+	for (const UStaticMeshSocket* SourceSocket : SourceMesh->Sockets)
+	{
+		if (!SourceSocket) continue;
+		UStaticMeshSocket* Socket = DuplicateObject<UStaticMeshSocket>(SourceSocket, Mesh);
+		Socket->RelativeLocation *= Scale;
+		Socket->RelativeScale *= Scale;
+		Mesh->Sockets.Add(Socket);
+	}
+
+	const TArray<FStaticMaterial> PreviousMaterials = Mesh->GetStaticMaterials();
+	Mesh->SetStaticMaterials(SourceMesh->GetStaticMaterials());
+	TMap<UMaterialInterface*, UMaterialInterface*> BakedMaterials;
+	for (int32 Slot = 0; Slot < SourceMesh->GetStaticMaterials().Num(); ++Slot)
+	{
+		UMaterialInstanceConstant* SourceMaterial = Cast<UMaterialInstanceConstant>(
+			SourceMesh->GetStaticMaterials()[Slot].MaterialInterface);
+		if (!SourceMaterial) continue;
+		const bool bStaticVAT = StaticVATMaterials.Contains(SourceMaterial);
+		TArray<TPair<FMaterialParameterInfo, FLinearColor>, TInlineAllocator<4>> DecodedBounds;
+		for (const FMaterialParameterInfo& Parameter : {
+			FMaterialParameterInfo(MassBattleATTParamNames::MinBBox),
+			FMaterialParameterInfo(MassBattleATTParamNames::SizeBBox),
+			FMaterialParameterInfo(MassBattleATTParamNames::MinBBox, EMaterialParameterAssociation::LayerParameter, 0),
+			FMaterialParameterInfo(MassBattleATTParamNames::SizeBBox, EMaterialParameterAssociation::LayerParameter, 0) })
+		{
+			FLinearColor Bounds;
+			if (!bStaticVAT && SourceMaterial->GetVectorParameterValue(Parameter, Bounds))
+			{
+				// VAT textures store normalized positions. Scale their decoded bounds with the mesh.
+				Bounds.R *= Scale;
+				Bounds.G *= Scale;
+				Bounds.B *= Scale;
+				DecodedBounds.Emplace(Parameter, Bounds);
+			}
+		}
+		if (!bStaticVAT && DecodedBounds.IsEmpty()) continue;
+		UMaterialInstanceConstant* Material = nullptr;
+		if (bUnitFolder && PreviousMaterials.IsValidIndex(Slot))
+		{
+			auto* Previous = Cast<UMaterialInstanceConstant>(PreviousMaterials[Slot].MaterialInterface);
+			if (Previous && Previous != SourceMaterial && Previous->GetOutermost()->GetName().StartsWith(Folder / TEXT("Material/")))
+				Material = Previous;
+		}
+		if (!Material)
+			Material = Cast<UMaterialInstanceConstant>(FindOrDuplicate(SourceMaterial, FString::Printf(TEXT("_BakedScaleMaterial_%d"), Slot)));
+		if (!Material || Material == SourceMaterial)
+		{
+			Error = TEXT("Could not create the baked VAT material output.");
+			return false;
+		}
+		Material->Modify();
+		UMaterialEditingLibrary::ClearAllMaterialInstanceParameters(Material);
+		Material->SetParentEditorOnly(SourceMaterial);
+		for (const auto& Bounds : DecodedBounds)
+		{
+			Material->SetVectorParameterValueEditorOnly(Bounds.Key, Bounds.Value);
+		}
+		for (const EMaterialParameterAssociation Association : { EMaterialParameterAssociation::GlobalParameter, EMaterialParameterAssociation::LayerParameter })
+		{
+			const bool bUseVAT = !bStaticVAT && UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(SourceMaterial, TEXT("UseVAT"), Association);
+			if (UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(Material, TEXT("UseVAT"), Association) != bUseVAT)
+			{
+				UMaterialEditingLibrary::SetMaterialInstanceStaticSwitchParameterValue(Material, TEXT("UseVAT"), bUseVAT, Association);
+			}
+			if (!bStaticVAT)
+			{
+				for (const FName SwitchName : {
+					MassBattleATTParamNames::BoneMode,
+					MassBattleATTParamNames::VertMode,
+					MassBattleATTParamNames::SpriteMode,
+					MassBattleATTParamNames::ISKMMode })
+				{
+					const bool bSwitchVal = UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(SourceMaterial, SwitchName, Association);
+					if (UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(Material, SwitchName, Association) != bSwitchVal)
+					{
+						UMaterialEditingLibrary::SetMaterialInstanceStaticSwitchParameterValue(Material, SwitchName, bSwitchVal, Association);
+					}
+				}
+			}
+		}
+		UMaterialEditingLibrary::UpdateMaterialInstance(Material);
+		Material->PostEditChange();
+		AssetsToSave.Add(Material);
+		Mesh->SetMaterial(Slot, Material);
+		BakedMaterials.Add(SourceMaterial, Material);
+	}
+	if (!UMBSTSingleTurretEditorLibrary::BakeExportedLayout(&Unit, Mesh, RenderScale.X, AssetsToSave, Error)) return false;
+	if (Changes)
+		if (const auto* Turret = FindSingleTurret(Unit))
+			Changes->Add(FString::Printf(TEXT("ExtraData.MutableSharedFragments.%d"), int32(Turret - Unit.ExtraData.MutableSharedFragments.GetData())));
+	Mesh->PostEditChange();
+	FStaticMeshCompilingManager::Get().FinishCompilation({ Mesh });
+	RendererBlueprint->Modify();
+	Renderer->Modify();
+	Renderer->AgentMesh = Mesh;
+	Renderer->NiagaraSystemAsset = SourceRenderer->NiagaraSystemAsset;
+	Renderer->BoneAnimDataAsset = SourceRenderer->BoneAnimDataAsset;
+	Renderer->ExtraBoneStreams = SourceRenderer->ExtraBoneStreams;
+	const auto GetBakedMaterial = [&BakedMaterials](UMaterialInterface* Original)
+	{
+		UMaterialInterface* const* Baked = BakedMaterials.Find(Original);
+		return Baked ? *Baked : Original;
+	};
+	Renderer->BoneBaseMaterial = GetBakedMaterial(SourceRenderer->BoneBaseMaterial.Get());
+	Renderer->BoneRendererMaterials = SourceRenderer->BoneRendererMaterials;
+	for (FMassBattleBoneRendererMaterials& Sections : Renderer->BoneRendererMaterials)
+	{
+		if (Sections.bStaticMaterials) continue;
+		for (TObjectPtr<UMaterialInterface>& Material : Sections.SectionMaterials)
+		{
+			Material = GetBakedMaterial(Material.Get());
+		}
+	}
+	FBlueprintEditorUtils::MarkBlueprintAsModified(RendererBlueprint);
+	FKismetEditorUtilities::CompileBlueprint(RendererBlueprint);
+	AssetsToSave.Add(Mesh);
+	AssetsToSave.Add(RendererBlueprint);
+	Unit.Visualize.RendererClass = RendererBlueprint->GeneratedClass.Get();
+	Unit.Visualize.Transform.SetScale3D(FVector3f::OneVector);
+	Unit.Collider.Radius *= UnitScale;
+	Unit.Collider.Height *= UnitScale;
+	if (Scale != 1.0)
+	{
+		const FName TransformField = GET_MEMBER_NAME_CHECKED(FFxConfig, Transform);
+		const UScriptStruct* TransformType = FindFProperty<FStructProperty>(FFxConfig::StaticStruct(), TransformField)->Struct;
+		for (TPropertyValueIterator<FStructProperty> Child(Unit.GetClass(), &Unit); Child; ++Child)
+		{
+			const auto [Property, Value] = *Child;
+			const UScriptStruct* Node = Property->Struct;
+
+			const FStructProperty* Transform = FindFProperty<FStructProperty>(Node, TransformField);
+			if (!Transform || Transform->Struct != TransformType) continue;
+			if (const FEnumProperty* Origin = FindFProperty<FEnumProperty>(Node, TEXT("SpawnOrigin")))
+			{
+				const int64 ValueOfOrigin = Origin->GetUnderlyingProperty()->GetSignedIntPropertyValue(Origin->ContainerPtrToValuePtr<void>(Value));
+				if ((Origin->GetEnum() == StaticEnum<ESpawnOrigin>() && ValueOfOrigin == int64(ESpawnOrigin::AtTarget))
+					|| (Origin->GetEnum() == StaticEnum<EPlaySoundOrigin_Attack>() && ValueOfOrigin == int64(EPlaySoundOrigin_Attack::PlaySound3D_AtTarget)))
+				{
+					continue;
+				}
+			}
+
+			FTransform3f& Mount = *Transform->ContainerPtrToValuePtr<FTransform3f>(const_cast<void*>(Value));
+			// Visualize also has a Transform field, but its scale is already in the mesh.
+			if (&Mount == &Unit.Visualize.Transform) continue;
+			if (Changes)
+			{
+				FString Field = Child.GetPropertyPathDebugString();
+				Field.ReplaceInline(TEXT("["), TEXT("."));
+				Field.ReplaceInline(TEXT("]"), TEXT(""));
+				Changes->Add(Field + TEXT(".Transform"));
+			}
+			Mount.ScaleTranslation(FVector3f(Scale));
+			Mount.SetScale3D(Mount.GetScale3D() * UnitScale);
+		}
+	}
+	Unit.Scaling.Scale = 1.0f;
+	return true;
+}
+
+static TSharedPtr<FJsonObject> NoUnitChange(UObject* DestinationUnit)
+{
+	auto Result = MakeSuccess();
+	Result->SetStringField(TEXT("asset_path"), DestinationUnit->GetPathName());
+	Result->SetBoolField(TEXT("saved"), false);
+	Result->SetBoolField(TEXT("model_reimported"), false);
+	Result->SetBoolField(TEXT("vat_rebaked"), false);
+	Result->SetBoolField(TEXT("render_scale_baked"), false);
+	Result->SetArrayField(TEXT("applied_diff"), {});
+	return Result;
+}
+
+static UObject* SourceGeometry(UMeshComponent* Component)
+{
+	if (auto* Skinned = Cast<USkeletalMeshComponent>(Component)) return Skinned->GetSkeletalMeshAsset();
+	if (auto* Static = Cast<UStaticMeshComponent>(Component)) return Static->GetStaticMesh();
+	return nullptr;
+}
+
+static TArray<UMeshComponent*> ModelGeometry(AActor* Actor)
+{
+	TArray<UMeshComponent*> Result;
+	Actor->GetComponents(Result, true);
+	Result.RemoveAll([](UMeshComponent* C) { return !SourceGeometry(C) || C->IsVisualizationComponent(); });
+	return Result;
+}
+
+static FString VerifyModel(const TArray<UMeshComponent*>& Parts, AActor* Output, const FTransform& SourceSpace = FTransform::Identity)
+{
+	if (!Output || Parts.IsEmpty()) return TEXT("The model could not be instantiated.");
+	auto Remaining = ModelGeometry(Output);
+	for (auto* Part : Parts)
+	{
+		const int32 Index = Remaining.IndexOfByPredicate([&](UMeshComponent* Copy)
+		{
+			return SourceGeometry(Part) == SourceGeometry(Copy) &&
+				(Part->GetComponentTransform() * SourceSpace).Equals(Copy->GetComponentTransform()) &&
+				Part->GetMaterials() == Copy->GetMaterials() &&
+				Part->IsVisible() == Copy->IsVisible() && Part->bHiddenInGame == Copy->bHiddenInGame &&
+				Part->GetAttachSocketName() == Copy->GetAttachSocketName();
+		});
+		if (Index == INDEX_NONE)
+		{
+			for (auto* Copy : Remaining)
+				if (SourceGeometry(Part) == SourceGeometry(Copy))
+					return FString::Printf(TEXT("%s differs. Source %s, output %s, materials equal %d, visibility equal %d, socket equal %d"),
+						*Part->GetPathName(), *Part->GetComponentTransform().ToString(), *Copy->GetComponentTransform().ToString(),
+						Part->GetMaterials() == Copy->GetMaterials(), Part->IsVisible() == Copy->IsVisible(), Part->GetAttachSocketName() == Copy->GetAttachSocketName());
+			return TEXT("Missing scene component: ") + Part->GetPathName();
+		}
+		Remaining.RemoveAtSwap(Index);
+	}
+	return Remaining.IsEmpty() ? FString() : TEXT("Extra rendered component: ") + Remaining[0]->GetName();
+}
+
+static FString ExportSceneModel(AMassBattleUnitSource* Source, TArray<UObject*>& Assets, TSet<FString>* Changes)
+{
+	FPreviewScene Scene{FPreviewScene::ConstructionValues()};
+	FActorSpawnParameters Spawn;
+	Spawn.ObjectFlags = RF_Transient;
+	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	auto* Input = Scene.GetWorld()->SpawnActor<AActor>(Source->GetClass(), FTransform::Identity, Spawn);
+	if (!Input) return TEXT("Cannot instantiate the source BP.");
+	auto Parts = ModelGeometry(Input);
+	if (Parts.IsEmpty()) return TEXT("No renderable components in the source BP.");
+	UClass* VisualClass = Source->Model->GetChildActorClass();
+	UBlueprint* Visual = VisualClass ? Cast<UBlueprint>(VisualClass->ClassGeneratedBy) : nullptr;
+	if (!Visual || !VisualClass || !VisualClass->IsChildOf(AMassBattleSceneModel::StaticClass()) || Visual->Status == BS_Error)
+		return TEXT("Invalid scene BP for Mass.");
+	auto* Defaults = VisualClass->GetDefaultObject<AMassBattleSceneModel>();
+	Defaults->Modify();
+	Defaults->SceneAnimation = FindSingleTurret(*Source->UnitData) ? UMBSTSceneAnimInstance::StaticClass() : nullptr;
+	Defaults->Clips.Reset();
+	for (auto* Part : Parts)
+	{
+		auto* Mesh = Cast<USkeletalMesh>(SourceGeometry(Part));
+		if (!Mesh) continue;
+		auto Clips = UMassBattleFuncLibEd::FindAndFillAnimSequences(Mesh, {},
+			FPackageName::GetLongPackagePath(Mesh->GetOutermost()->GetName()), FString());
+		auto Add = [&](EAnimState State, const TArray<TObjectPtr<UAnimSequence>>& Sequences)
+		{
+			for (UAnimSequence* Sequence : Sequences)
+			{
+				auto& Entry = Defaults->Clips.AddDefaulted_GetRef();
+				Entry.State = State;
+				Entry.Sequence = Sequence;
+			}
+		};
+		Add(EAnimState::Idle, Clips.Idle);
+		Add(EAnimState::Move, Clips.Move);
+		Add(EAnimState::Attacking, Clips.Attack);
+		Add(EAnimState::BeingHit, Clips.Hit);
+		Add(EAnimState::Dying, Clips.Death);
+		Add(EAnimState::Appearing, Clips.Appear);
+		Add(EAnimState::Falling, Clips.Fall);
+	}
+	const FString Error = VerifyModel(Parts, Scene.GetWorld()->SpawnActor<AActor>(VisualClass, FTransform::Identity, Spawn));
+	if (!Error.IsEmpty()) return Error;
+	Assets.AddUnique(Visual);
+	auto& Unit = *Source->UnitData;
+	Unit.Modify();
+	Unit.Visualize.SoftBindingActorClass = VisualClass;
+	Unit.Event.bEnable = true;
+	Unit.Event.bGenerateAnimStateChangeEvent = true;
+	auto& LOD = Unit.LODShared.RenderLOD;
+	for (auto* Band : { &LOD.Data0, &LOD.Data1, &LOD.Data2, &LOD.Data3, &LOD.Data4 })
+		Band->Representation = ERepresentationMode::Actor;
+	if (Changes)
+		for (const TCHAR* Path : { TEXT("Visualize.SoftBindingActorClass"), TEXT("LODShared.RenderLOD"), TEXT("Event.bEnable"), TEXT("Event.bGenerateAnimStateChangeEvent") })
+			Changes->Add(Path);
+	return FString();
+}
+
+FString UMassBattleUnitMCPApi::MCP_UnitUpdateSource(const FString& SourcePath, bool bSaveAssets)
+{
+	return UpdateSource(AMassBattleUnitSource::Resolve(LoadObject<UBlueprint>(nullptr, *SourcePath)), bSaveAssets);
+}
+
+FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool bSaveAssets, bool bRebakeVAT, TSet<FString>* Changes, const TArray<UObject*>& Imported)
 {
 	if (!Source || !Source->UnitData || !Source->GetSourceAsset())
 		return MakeErrorJson(TEXT("Update requires a saved source Actor Blueprint with UnitData."));
@@ -2266,7 +2505,8 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 		Defaults->ExportPath = Source->ExportPath;
 		Defaults->VATData = Source->VATData;
 		Defaults->VATDriver = Source->VATDriver;
-		const FString Result = UpdateSource(Defaults, bSaveAssets, bRebakeVAT);
+		Defaults->bBakeRenderScale = Source->bBakeRenderScale;
+		const FString Result = UpdateSource(Defaults, bSaveAssets, bRebakeVAT, Changes, Imported);
 		Source->ExportedUnit = Defaults->ExportedUnit;
 		return Result;
 	}
@@ -2280,63 +2520,72 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 	const FString ObjectPath = Destination + TEXT(".") + Name;
 	UObject* Occupant = LoadObject<UObject>(nullptr, *ObjectPath);
 	UMassBattleAgentConfigDataAsset* DestinationUnit = Cast<UMassBattleAgentConfigDataAsset>(Occupant);
+	if (Destination.StartsWith(TEXT("/Game/Unit/")) && Destination.EndsWith(TEXT("/Unit"))
+		&& (!DestinationUnit || Source->ExportedUnit.Get() != DestinationUnit))
+		return MakeErrorJson(TEXT("The registered unit must exist and match the source export before updating."));
 	if (Occupant && !DestinationUnit)
 		return MakeErrorJson(TEXT("Export destination contains an asset of a different type."));
 	UMassBattleAgentConfigDataAsset* TargetUnit = DestinationUnit ? DestinationUnit : Source->ExportedUnit.Get();
 
 	TArray<UObject*> VatAssetsToSave;
-	if (Source->VATData)
+	const bool bSceneModel = !Source->SourceModelDigest.IsEmpty() || Source->Model->GetChildActorClass() != nullptr;
+	if (bSceneModel && (!Changes || !Imported.IsEmpty() || !TargetUnit))
 	{
-		FPreviewScene PreviewScene{FPreviewScene::ConstructionValues()};
-		FActorSpawnParameters SpawnParameters;
-		SpawnParameters.ObjectFlags = RF_Transient;
-		SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		AActor* Preview = bRebakeVAT ? PreviewScene.GetWorld()->SpawnActor<AActor>(Source->GetClass(), FTransform::Identity, SpawnParameters) : nullptr;
-		USkeletalMeshComponent* Driver = Preview ? Cast<USkeletalMeshComponent>(Source->VATDriver.GetComponent(Preview)) : nullptr;
-		if (bRebakeVAT && (!Driver || !Driver->GetSkeletalMeshAsset()))
-			return MakeErrorJson(TEXT("VAT driver must resolve to a source SkeletalMeshComponent."));
+		const FString ModelError = ExportSceneModel(Source, VatAssetsToSave, Changes);
+		if (!ModelError.IsEmpty()) return MakeErrorJson(ModelError);
+	}
+	const bool bBakeVAT = !bSceneModel && bRebakeVAT && Source->VATData;
+	if (bBakeVAT)
+	{
+		USkeletalMesh* ResolvedSkeletalMesh = Source->VATData->SkeletalMesh.LoadSynchronous();
+		{
+			FPreviewScene PreviewScene{FPreviewScene::ConstructionValues()};
+			FActorSpawnParameters SpawnParameters;
+			SpawnParameters.ObjectFlags = RF_Transient;
+			SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			AActor* Preview = PreviewScene.GetWorld()->SpawnActor<AActor>(Source->GetClass(), FTransform::Identity, SpawnParameters);
+			USkeletalMeshComponent* Driver = Preview ? Cast<USkeletalMeshComponent>(Source->VATDriver.GetComponent(Preview)) : nullptr;
+			ResolvedSkeletalMesh = Driver ? Driver->GetSkeletalMeshAsset() : nullptr;
+		}
+		if (!ResolvedSkeletalMesh)
+			return MakeErrorJson(TEXT("The selected VAT driver must have a SkeletalMesh."));
 		UClass* RendererClass = Source->UnitData->Visualize.RendererClass.LoadSynchronous();
 		AMassBattleAgentRenderer* Renderer = RendererClass ? RendererClass->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
 		UStaticMesh* Mesh = Renderer ? Renderer->AgentMesh.Get() : nullptr;
 		if (!Mesh) return MakeErrorJson(TEXT("Source renderer has no StaticMesh for VAT export."));
 		UMassBattleATTDataAsset* VatData = Source->VATData;
-		TArray<TObjectPtr<UAnimSequence>> EnabledSequences;
-		for (const FMassBattleATTAnimSequenceInfo& Sequence : VatData->AnimSequences)
-			if (Sequence.bEnabled) EnabledSequences.Add(Sequence.AnimSequence);
-		auto ResolveBucket = [&](const FAnimData& Bucket)
-		{
-			TArray<TObjectPtr<UAnimSequence>> Sequences;
-			for (int32 Slot = 0; Slot < AnimationHelpers::SlotsPerBucket; ++Slot)
-			{
-				const int32 Index = static_cast<int32>(AnimationHelpers::GetDataFromIndex(Bucket, Slot).X);
-				if (EnabledSequences.IsValidIndex(Index)) Sequences.Add(EnabledSequences[Index]);
-			}
-			return Sequences;
-		};
-		const FAnimsData& OldAnims = Source->UnitData->AnimShared.AnimData;
+		VatData->Modify();
 		FFoundAnimSequences FoundAnims;
-		FoundAnims.Idle = ResolveBucket(OldAnims.IdleAnimData);
-		FoundAnims.Move = ResolveBucket(OldAnims.MoveAnimData);
-		FoundAnims.Fall = ResolveBucket(OldAnims.FallAnimData);
-		FoundAnims.Appear = ResolveBucket(OldAnims.AppearAnimData);
-		FoundAnims.Attack = ResolveBucket(OldAnims.AttackAnimData);
-		FoundAnims.Hit = ResolveBucket(OldAnims.HitAnimData);
-		FoundAnims.Death = ResolveBucket(OldAnims.DeathAnimData);
-		FoundAnims.Other = ResolveBucket(OldAnims.OtherAnimData);
-		if (bRebakeVAT)
 		{
-			VatData->Modify();
-			VatData->SkeletalMesh = Driver->GetSkeletalMeshAsset();
-			// Bake the renderer mesh itself so its lookup UVs match the generated textures.
-			VatData->StaticMesh = Mesh;
+			TArray<TObjectPtr<UAnimSequence>> EnabledSequences;
+			for (const FMassBattleATTAnimSequenceInfo& Sequence : VatData->AnimSequences)
+				if (Sequence.bEnabled) EnabledSequences.Add(Sequence.AnimSequence);
+			auto ResolveBucket = [&](const FAnimData& Bucket)
+			{
+				TArray<TObjectPtr<UAnimSequence>> Sequences;
+				for (int32 Slot = 0; Slot < AnimationHelpers::SlotsPerBucket; ++Slot)
+				{
+					const int32 Index = static_cast<int32>(AnimationHelpers::GetDataFromIndex(Bucket, Slot).X);
+					if (EnabledSequences.IsValidIndex(Index)) Sequences.Add(EnabledSequences[Index]);
+				}
+				return Sequences;
+			};
+			const FAnimsData& OldAnims = Source->UnitData->AnimShared.AnimData;
+			FoundAnims.Idle = ResolveBucket(OldAnims.IdleAnimData);
+			FoundAnims.Move = ResolveBucket(OldAnims.MoveAnimData);
+			FoundAnims.Fall = ResolveBucket(OldAnims.FallAnimData);
+			FoundAnims.Appear = ResolveBucket(OldAnims.AppearAnimData);
+			FoundAnims.Attack = ResolveBucket(OldAnims.AttackAnimData);
+			FoundAnims.Hit = ResolveBucket(OldAnims.HitAnimData);
+			FoundAnims.Death = ResolveBucket(OldAnims.DeathAnimData);
+			FoundAnims.Other = ResolveBucket(OldAnims.OtherAnimData);
 		}
-		if (bRebakeVAT && !UMassBattleATTBakeLibrary::AnimationToTexture(VatData))
+		VatData->SkeletalMesh = ResolvedSkeletalMesh;
+		VatData->StaticMesh = Mesh;
+		if (!UMassBattleATTBakeLibrary::AnimationToTexture(VatData))
 			return MakeErrorJson(TEXT("Source VAT bake failed."));
-		if (bRebakeVAT)
-		{
-			Source->UnitData->Modify();
-			Source->UnitData->AnimShared.AnimData = UMassBattleFuncLibEd::CreateAnimsDataFromSequences(VatData, FoundAnims);
-		}
+		Source->UnitData->Modify();
+		Source->UnitData->AnimShared.AnimData = UMassBattleFuncLibEd::CreateAnimsDataFromSequences(VatData, FoundAnims);
 		FString AnimTextureFolder = FPackageName::GetLongPackagePath(Destination);
 		FString AnimTextureName = TEXT("AnimDataTex_") + Name;
 		if (!Mesh->GetStaticMaterials().IsEmpty() && Mesh->GetStaticMaterials()[0].MaterialInterface)
@@ -2353,12 +2602,30 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 		}
 		UTexture2D* AnimDataTexture = UMassBattleFuncLibEd::CreateAnimDataTexture(VatData->Animations, AnimTextureFolder, AnimTextureName);
 		if (!AnimDataTexture) return MakeErrorJson(TEXT("Source animation frame texture could not be updated."));
-		if (bRebakeVAT)
-			VatAssetsToSave = { VatData, Mesh, VatData->GetVertexPositionTexture(), VatData->GetVertexNormalTexture(),
-				VatData->GetBonePositionTexture(), VatData->GetBoneRotationTexture(), VatData->GetBoneWeightTexture() };
-		VatAssetsToSave.Add(AnimDataTexture);
+		VatAssetsToSave = { VatData, Mesh, AnimDataTexture };
+		if (VatData->Mode == EMassBattleATTMode::Vertex)
+		{
+			VatAssetsToSave.Add(VatData->GetVertexPositionTexture());
+			VatAssetsToSave.Add(VatData->GetVertexNormalTexture());
+		}
+		else
+		{
+			VatAssetsToSave.Add(VatData->GetBonePositionTexture());
+			VatAssetsToSave.Add(VatData->GetBoneRotationTexture());
+			VatAssetsToSave.Add(VatData->GetBoneWeightTexture());
+		}
+		bool bUsesBoneCSMaster = false;
+		TArray<TObjectPtr<UMaterialInterface>> MeshSectionMaterials;
 		for (const FStaticMaterial& Slot : Mesh->GetStaticMaterials())
 		{
+			MeshSectionMaterials.Add(Slot.MaterialInterface);
+			if (UMaterialInterface* BaseMaterial = Slot.MaterialInterface ? Slot.MaterialInterface->GetBaseMaterial() : nullptr)
+			{
+				if (BaseMaterial->GetPathName().Contains(TEXT("M_VATMaster_CS")))
+				{
+					bUsesBoneCSMaster = true;
+				}
+			}
 			if (UMaterialInstanceConstant* Material = Cast<UMaterialInstanceConstant>(Slot.MaterialInterface))
 			{
 				UMassBattleATTBakeLibrary::UpdateMaterialInstanceFromDataAsset(VatData, Material, EMaterialParameterAssociation::GlobalParameter);
@@ -2376,25 +2643,91 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 				}
 				Material->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("AnimDataTex"), EMaterialParameterAssociation::GlobalParameter), AnimDataTexture);
 				Material->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("AnimDataTex"), EMaterialParameterAssociation::LayerParameter, 0), AnimDataTexture);
-				Material->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("NumFrames"), EMaterialParameterAssociation::GlobalParameter), VatData->NumFrames);
-				Material->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("NumFrames"), EMaterialParameterAssociation::LayerParameter, 0), VatData->NumFrames);
+				UMaterialEditingLibrary::UpdateMaterialInstance(Material);
+				Material->PostEditChange();
 				VatAssetsToSave.AddUnique(Material);
 			}
 		}
+		if (bUsesBoneCSMaster && VatData->Mode == EMassBattleATTMode::Bone && Renderer)
+		{
+			if (UBlueprint* RendererBlueprint = Cast<UBlueprint>(RendererClass->ClassGeneratedBy))
+			{
+				bool bRendererChanged = false;
+				if (Renderer->BoneAnimDataAsset != VatData)
+				{
+					RendererBlueprint->Modify();
+					Renderer->Modify();
+					Renderer->BoneAnimDataAsset = VatData;
+					bRendererChanged = true;
+				}
+				if (Renderer->BoneRendererMaterials.IsEmpty())
+				{
+					RendererBlueprint->Modify();
+					Renderer->Modify();
+					FMassBattleBoneRendererMaterials Entry;
+					Entry.PartIndex = 0;
+					Entry.VersionIndex = 0;
+					Entry.SectionMaterials = MeshSectionMaterials;
+					Entry.BoneStreamIndex = 0;
+					Entry.bStaticMaterials = false;
+					Renderer->BoneRendererMaterials.Add(MoveTemp(Entry));
+					bRendererChanged = true;
+				}
+				if (bRendererChanged)
+				{
+					FBlueprintEditorUtils::MarkBlueprintAsModified(RendererBlueprint);
+					FKismetEditorUtilities::CompileBlueprint(RendererBlueprint);
+					VatAssetsToSave.AddUnique(RendererBlueprint);
+				}
+			}
+		}
 	}
-	TArray<TSharedPtr<FJsonObject>> Patches;
-	TArray<TSharedPtr<FJsonValue>> Errors;
-	TSharedPtr<FJsonObject> ReadOptions = ParseObject(TEXT("{\"detail\":\"full\",\"include_defaults\":true}"));
+	TStrongObjectPtr<UMassBattleAgentConfigDataAsset> BakedUnit;
+	UMassBattleAgentConfigDataAsset* ExportData = Source->UnitData;
+	bool bScaleChanged = !Changes || bRebakeVAT;
+	if (Changes)
+	{
+		for (const FString& Path : *Changes)
+			bScaleChanged |= IsRenderInput(Path) && Source->bBakeRenderScale;
+		if (bBakeVAT)
+		{
+			Changes->Add(TEXT("AnimShared.AnimData"));
+			Changes->Add(TEXT("Animating.SampleRate"));
+		}
+		if (bScaleChanged)
+			for (const TCHAR* Field : {TEXT("Scaling.Scale"), TEXT("Visualize.Transform"), TEXT("Visualize.RendererClass"), TEXT("Collider.Radius"), TEXT("Collider.Height")})
+				Changes->Add(Field);
+	}
+	if (!bSceneModel && Source->bBakeRenderScale && (bScaleChanged || !TargetUnit))
+	{
+		BakedUnit.Reset(DuplicateObject<UMassBattleAgentConfigDataAsset>(ExportData, GetTransientPackage()));
+		FString BakeError;
+		if (!BakeSourceRenderScale(*BakedUnit.Get(), Destination, Changes, VatAssetsToSave, BakeError))
+			return MakeErrorJson(BakeError);
+		ExportData = BakedUnit.Get();
+	}
+	TMap<FString, FString> Before;
 	if (TargetUnit)
 	{
-		TSharedPtr<FJsonObject> Options = ParseObject(TEXT("{\"replace_arrays\":true,\"expected_before\":false}"));
-		Patches = BuildUnionMergePatches(Source->bHasUpdated ? Source->LastUpdatedSource.Get() : TargetUnit,
-			BuildSourceAlignedUnitJson(Source->UnitData, ReadOptions), Options, Errors, Source->UnitData);
+		TSet<FString> Fields;
+		if (Changes) Fields = *Changes;
+		else for (TFieldIterator<FProperty> It(TargetUnit->GetClass()); It; ++It)
+			if (It->HasAnyPropertyFlags(CPF_Edit) && !It->HasAnyPropertyFlags(CPF_Transient))
+				Fields.Add(It->GetName());
+		for (const FString& Field : Fields)
+		{
+			FResolvedPropertyPath From, To;
+			if (!ResolvePropertyPath(ExportData, Field, From)
+				|| !ResolvePropertyPath(TargetUnit, Field, To))
+				return MakeErrorJson(TEXT("Cannot project field ") + Field);
+			if (!SameExportValue(From, To))
+				Before.Add(Field, ExportProperty(To.Property, To.ValuePtr));
+		}
+		if (Changes && Changes->IsEmpty() && DestinationUnit && Source->ExportedUnit == DestinationUnit)
+		{
+			return ToJsonString(NoUnitChange(DestinationUnit));
+		}
 	}
-	if (!Errors.IsEmpty()) return MakeErrorJson(TEXT("Source fields could not be converted to update patches."));
-	bool bInvalid = false;
-	TArray<TSharedPtr<FJsonValue>> Diff = BuildPatchDiffArray(TargetUnit, Patches, bInvalid);
-	if (bInvalid) return MakeErrorJson(TEXT("Source diff validation failed; export was not changed."));
 	if (DestinationUnit)
 	{
 		Source->Modify();
@@ -2407,7 +2740,7 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 	if (!Source->ExportedUnit)
 	{
 		Source->Modify();
-		Source->ExportedUnit = DuplicateObject<UMassBattleAgentConfigDataAsset>(Source->UnitData, CreatePackage(*Destination), *Name);
+		Source->ExportedUnit = DuplicateObject<UMassBattleAgentConfigDataAsset>(ExportData, CreatePackage(*Destination), *Name);
 		Source->ExportedUnit->SetFlags(RF_Public | RF_Standalone);
 		FAssetRegistryModule::AssetCreated(Source->ExportedUnit);
 		bCreated = true;
@@ -2420,38 +2753,63 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 			return MakeErrorJson(TEXT("Export move failed; source baseline was not advanced."));
 		bMoved = true;
 	}
-	if (Source->VATData) Source->ExportedUnit->Animating.SampleRate = FMath::RoundToInt(Source->VATData->SampleRate);
-	if (!Patches.IsEmpty())
+	if (!bCreated && !Before.IsEmpty())
 	{
-		TSharedPtr<FJsonObject> PatchRoot = MakeShared<FJsonObject>();
-		PatchRoot->SetArrayField(TEXT("patches"), CopyPatchesToJsonValues(Patches));
-		TSharedPtr<FJsonObject> Plan = ParseObject(MCP_UnitPlanUpdate(Source->ExportedUnit->GetPathName(), ToJsonString(PatchRoot)));
-		if (!Plan.IsValid() || !Plan->GetBoolField(TEXT("success"))) return ToJsonString(Plan);
-		const FString Result = MCP_UnitApplyPlan(Plan->GetStringField(TEXT("plan_id")), bSaveAssets);
-		if (!ParseObject(Result)->GetBoolField(TEXT("success"))) return Result;
+		Source->ExportedUnit->Modify();
+		for (const auto& Field : Before)
+		{
+			if (!CopyUnitField(ExportData, TargetUnit, Field.Key))
+				return MakeErrorJson(TEXT("Cannot export field ") + Field.Key);
+		}
 	}
-	if (Patches.IsEmpty() && !ApplyHealthBarDefaults(Source->ExportedUnit, bSaveAssets, Error)) return MakeErrorJson(Error);
+	if (bSceneModel)
+	{
+		for (const auto& Field : Before)
+		{
+			FResolvedPropertyPath From, To;
+			if (!ResolvePropertyPath(ExportData, Field.Key, From) || !ResolvePropertyPath(Source->ExportedUnit, Field.Key, To)
+				|| !SameExportValue(From, To))
+				return MakeErrorJson(TEXT("Export differs from BP at ") + Field.Key);
+		}
+		if (Source->ExportedUnit->Visualize.SoftBindingActorClass != Source->UnitData->Visualize.SoftBindingActorClass)
+			return MakeErrorJson(TEXT("The exported unit does not bind the source scene."));
+	}
+	if (bBakeVAT) Source->ExportedUnit->Animating.SampleRate = FMath::RoundToInt(Source->VATData->SampleRate);
+	if (!ApplyHealthBarDefaults(Source->ExportedUnit, bSaveAssets, Error)) return MakeErrorJson(Error);
 	if (bSaveAssets)
 	{
+		for (UObject* Asset : Imported) VatAssetsToSave.AddUnique(Asset);
 		for (UObject* Asset : VatAssetsToSave)
 			if (Asset && !SaveAsset(Asset, Error)) return MakeErrorJson(Error);
 	}
-	if (bSaveAssets && !SaveAsset(Source->ExportedUnit, Error)) return MakeErrorJson(Error);
+	if (bSaveAssets && (bCreated || bMoved || !Before.IsEmpty() || bRebakeVAT) && !SaveAsset(Source->ExportedUnit, Error)) return MakeErrorJson(Error);
+	TArray<TSharedPtr<FJsonValue>> Diff;
+	for (const auto& Field : Before)
+	{
+		FString After;
+		if (!TryExportPath(Source->ExportedUnit, Field.Key, After) || After == Field.Value) continue;
+		TSharedPtr<FJsonObject> Change = MakeShared<FJsonObject>();
+		Change->SetStringField(TEXT("path"), Field.Key);
+		Change->SetStringField(TEXT("before"), Field.Value);
+		Change->SetStringField(TEXT("after"), After);
+		Diff.Add(MakeShared<FJsonValueObject>(Change));
+	}
 	Source->Modify();
-	UEngine::FCopyPropertiesForUnrelatedObjectsParams CopyOptions;
-	CopyOptions.bDoDelta = false;
-	UEngine::CopyPropertiesForUnrelatedObjects(Source->UnitData, Source->LastUpdatedSource, CopyOptions);
-	Source->bHasUpdated = true;
 	TSharedPtr<FJsonObject> Result = MakeSuccess();
 	Result->SetStringField(TEXT("asset_path"), Source->ExportedUnit->GetPathName());
+	Result->SetBoolField(TEXT("saved"), bSaveAssets);
 	Result->SetBoolField(TEXT("created"), bCreated);
 	Result->SetBoolField(TEXT("moved"), bMoved);
-	Result->SetBoolField(TEXT("vat_rebaked"), Source->VATData && bRebakeVAT);
+	Result->SetBoolField(TEXT("model_reimported"), !Imported.IsEmpty());
+	Result->SetBoolField(TEXT("vat_rebaked"), bBakeVAT);
+	Result->SetBoolField(TEXT("render_scale_baked"), !bSceneModel && Source->bBakeRenderScale && bScaleChanged);
 	Result->SetArrayField(TEXT("applied_diff"), Diff);
 	Source->LastReport = ToJsonString(Result);
-	FBlueprintEditorUtils::MarkBlueprintAsModified(CastChecked<UBlueprint>(Source->GetSourceAsset()));
-	if (bSaveAssets && !SaveAsset(Source->GetSourceAsset(), Error)) return MakeErrorJson(Error);
-	return Source->LastReport;
+	auto* Blueprint = CastChecked<UBlueprint>(Source->GetSourceAsset());
+	const FString Report = Source->LastReport;
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	if (bSaveAssets && !SaveAsset(Blueprint, Error)) return MakeErrorJson(Error);
+	return Report;
 }
 
 FString UMassBattleUnitMCPApi::MCP_UnitList(const FString& OptionsJson)
@@ -2525,6 +2883,8 @@ FString UMassBattleUnitMCPApi::MCP_UnitGet(const FString& UnitPath, const FStrin
 		Root->SetStringField(TEXT("export_path"), Source->ExportPath);
 		Root->SetStringField(TEXT("exported_unit"), GetObjectPathString(Source->ExportedUnit));
 		Root->SetStringField(TEXT("last_report"), Source->LastReport);
+		Root->SetStringField(TEXT("model_digest"), Source->SourceModelDigest);
+		Root->SetBoolField(TEXT("bake_render_scale"), Source->bBakeRenderScale);
 	}
 	Root->SetStringField(TEXT("detail"), GetDetailLabel(Options));
 	Root->SetObjectField(TEXT("default_ignore_policy"), BuildIgnorePolicyJson());
@@ -2670,53 +3030,204 @@ FString UMassBattleUnitMCPApi::MCP_UnitExport(const FString& OptionsJson)
 	return ToJsonString(Root);
 }
 
-FString UMassBattleUnitMCPApi::MCP_UnitPlanUpdate(const FString& UnitPath, const FString& PatchJson)
+static bool CollectUnitDelta(UObject* Target, UObject* Staged, const TArray<TSharedPtr<FJsonObject>>& Patches,
+	TSet<FString>& Changes, TSet<FString>& ExportOnly, TArray<TSharedPtr<FJsonValue>>& AppliedDiffs, FString& Error)
 {
-	TSharedPtr<FJsonObject> PatchRoot = ParseObject(PatchJson);
-	if (!PatchRoot.IsValid())
+	AMassBattleUnitSource* Source = Target->GetTypedOuter<AMassBattleUnitSource>();
+	for (const auto& Patch : Patches)
 	{
-		return MakeErrorJson(TEXT("PatchJson is not valid JSON"));
+		FPatchPreview Preview;
+		if (!ApplyPatch(Staged, Patch, false, Preview)) { Error = Preview.Error; return false; }
+		FResolvedPropertyPath From, To;
+		if (!ResolvePropertyPath(Staged, Preview.Path, From)
+			|| !ResolvePropertyPath(Target, Preview.Path, To))
+			{ Error = TEXT("Invalid field ") + Preview.Path; return false; }
+		if (From.Property->Identical(From.ValuePtr, To.ValuePtr))
+		{
+			if (Source && Source->ExportedUnit && !(Source->bBakeRenderScale && IsRenderInput(Preview.Path)))
+			{
+				FResolvedPropertyPath Output;
+				if (ResolvePropertyPath(Source->ExportedUnit, Preview.Path, Output)
+					&& !From.Property->Identical(From.ValuePtr, Output.ValuePtr))
+				{
+					ExportOnly.Add(Preview.Path);
+					Preview.Before = ExportProperty(Output.Property, Output.ValuePtr);
+					AppliedDiffs.Add(MakeShared<FJsonValueObject>(PatchPreviewToJson(Preview)));
+				}
+			}
+			continue;
+		}
+		Changes.Add(Preview.Path);
+		AppliedDiffs.Add(MakeShared<FJsonValueObject>(PatchPreviewToJson(Preview)));
 	}
-
-	FString Error;
-	UMassBattleAgentConfigDataAsset* Unit = LoadUnit(UnitPath, Error);
-	if (!Unit)
-	{
-		return MakeErrorJson(Error);
-	}
-
-	TArray<TSharedPtr<FJsonObject>> Patches = GetPatchObjects(PatchRoot);
-	if (Patches.IsEmpty())
-	{
-		return MakeErrorJson(TEXT("PatchJson requires a non-empty 'patches' array"));
-	}
-
-	bool bHasError = false;
-	TArray<TSharedPtr<FJsonValue>> Diff = BuildPatchDiffArray(Unit, Patches, bHasError);
-
-	TSharedPtr<FJsonObject> Plan = BuildPlanBase(TEXT("update_unit"));
-	Plan->SetStringField(TEXT("target_path"), UnitPath);
-	Plan->SetArrayField(TEXT("patches"), CopyPatchesToJsonValues(Patches));
-	Plan->SetArrayField(TEXT("diff"), Diff);
-	Plan->SetBoolField(TEXT("applicable"), !bHasError);
-
-	FString PlanPath;
-	if (!SavePlan(Plan, PlanPath, Error))
-	{
-		return MakeErrorJson(Error);
-	}
-
-	TSharedPtr<FJsonObject> Root = MakeSuccess();
-	Root->SetStringField(TEXT("plan_id"), Plan->GetStringField(TEXT("plan_id")));
-	Root->SetStringField(TEXT("plan_path"), PlanPath);
-	Root->SetBoolField(TEXT("applicable"), !bHasError);
-	Root->SetArrayField(TEXT("diff"), Diff);
-	return ToJsonString(Root);
+	return true;
 }
 
-FString UMassBattleUnitMCPApi::MCP_UnitPlanMergeUpdate(const FString& UnitPath, const FString& UnitDataJson)
+static TOptional<double> ReadStaticMeshRenderMinimumZ(const UStaticMesh& Mesh)
 {
-	TSharedPtr<FJsonObject> MergeRoot = ParseObject(UnitDataJson);
+	const FStaticMeshRenderData* RenderData = Mesh.GetRenderData();
+	if (!RenderData) return {};
+	TOptional<double> Minimum;
+	for (const FStaticMeshLODResources& LOD : RenderData->LODResources)
+	{
+		const FPositionVertexBuffer& Positions = LOD.VertexBuffers.PositionVertexBuffer;
+		if (Positions.GetNumVertices() > 0 && !Positions.GetVertexData()) return {};
+		for (uint32 Index = 0; Index < Positions.GetNumVertices(); ++Index)
+		{
+			const double Z = Positions.VertexPosition(Index).Z;
+			Minimum = Minimum.IsSet() ? FMath::Min(Minimum.GetValue(), Z) : Z;
+		}
+	}
+	return Minimum;
+}
+
+static FString RebaseStaticUnitMeshToGround(const FString& UnitPath, bool bDryRun, bool bSaveAssets)
+{
+	FString Error;
+	const UMassBattleAgentConfigDataAsset* Unit = LoadUnit(UnitPath, Error);
+	if (!Unit) return MakeErrorJson(Error);
+	const UClass* RendererClass = Unit->Visualize.RendererClass.LoadSynchronous();
+	const AMassBattleAgentRenderer* Renderer = RendererClass ? RendererClass->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
+	UStaticMesh* Mesh = Renderer ? Renderer->AgentMesh.Get() : nullptr;
+	if (!Mesh) return MakeErrorJson(TEXT("The unit has no exported static mesh."));
+
+	FStaticMeshCompilingManager::Get().FinishCompilation({ Mesh });
+	TArray<TPair<int32, double>> SourceLODs;
+	double MinimumZ = TNumericLimits<double>::Max();
+	auto ReadMinimum = [&MinimumZ](const FMeshDescription& Description, double ScaleZ)
+	{
+		const FStaticMeshConstAttributes Attributes(Description);
+		const TVertexAttributesConstRef<FVector3f> Positions = Attributes.GetVertexPositions();
+		for (const FVertexID Vertex : Description.Vertices().GetElementIDs())
+		{
+			MinimumZ = FMath::Min(MinimumZ, Positions[Vertex].Z * ScaleZ);
+		}
+	};
+	for (int32 LOD = 0; LOD < Mesh->GetNumSourceModels(); ++LOD)
+	{
+		if (const FMeshDescription* Description = Mesh->GetMeshDescription(LOD))
+		{
+			const double ScaleZ = Mesh->GetSourceModel(LOD).BuildSettings.BuildScale3D.Z;
+			if (FMath::IsNearlyZero(ScaleZ)) return MakeErrorJson(TEXT("The mesh has a zero LOD build scale on Z."));
+			SourceLODs.Emplace(LOD, ScaleZ);
+			ReadMinimum(*Description, ScaleZ);
+		}
+	}
+	FMeshDescription* HiRes = Mesh->GetHiResMeshDescription();
+	const double HiResScaleZ = HiRes ? Mesh->GetHiResSourceModel().BuildSettings.BuildScale3D.Z : 1.0;
+	if (HiRes)
+	{
+		if (FMath::IsNearlyZero(HiResScaleZ)) return MakeErrorJson(TEXT("The mesh has a zero high-resolution build scale on Z."));
+		ReadMinimum(*HiRes, HiResScaleZ);
+	}
+	if (SourceLODs.IsEmpty() || MinimumZ == TNumericLimits<double>::Max())
+		return MakeErrorJson(TEXT("The exported mesh has no editable source geometry."));
+
+	const double ShiftZ = FMath::Max(0.0, -MinimumZ);
+	const TOptional<double> RenderBefore = ReadStaticMeshRenderMinimumZ(*Mesh);
+	const TSharedPtr<FJsonObject> Result = MakeSuccess();
+	Result->SetStringField(TEXT("mesh"), Mesh->GetPathName());
+	Result->SetNumberField(TEXT("source_minimum_z"), MinimumZ);
+	Result->SetNumberField(TEXT("geometry_translation_z"), ShiftZ);
+	if (RenderBefore.IsSet()) Result->SetNumberField(TEXT("render_minimum_z"), RenderBefore.GetValue());
+	Result->SetBoolField(TEXT("dry_run"), bDryRun);
+	if (bDryRun) return ToJsonString(Result);
+
+	const bool bRebuild = ShiftZ > 0.0 || (RenderBefore.IsSet() && RenderBefore.GetValue() < -UE_KINDA_SMALL_NUMBER);
+	if (bRebuild)
+	{
+		TArray<FName> Referencers;
+		GetAssetRegistry().GetReferencers(Mesh->GetOutermost()->GetFName(), Referencers);
+		for (FName Package : Referencers)
+		{
+			TArray<FAssetData> Assets;
+			GetAssetRegistry().GetAssetsByPackageName(Package, Assets);
+			if (Assets.ContainsByPredicate([](const FAssetData& Asset)
+			{
+				return Asset.AssetClassPath == UMassBattleATTDataAsset::StaticClass()->GetClassPathName();
+			})) return MakeErrorJson(TEXT("The mesh is bound to VAT data and must be rebaked with that data."));
+		}
+
+		UBodySetup* Body = ShiftZ > 0.0 ? Mesh->GetBodySetup() : nullptr;
+		if (Body)
+		{
+			const FKAggregateGeom& Shapes = Body->AggGeom;
+			const int32 Supported = Shapes.SphereElems.Num() + Shapes.BoxElems.Num() + Shapes.SphylElems.Num()
+				+ Shapes.TaperedCapsuleElems.Num() + Shapes.ConvexElems.Num();
+			if (Shapes.GetElementCount() != Supported)
+				return MakeErrorJson(TEXT("The mesh uses a collision shape that this pivot edit cannot preserve."));
+		}
+		Mesh->Modify();
+		for (const TPair<int32, double>& LOD : SourceLODs)
+		{
+			Mesh->ModifyMeshDescription(LOD.Key);
+			FStaticMeshOperations::ApplyTransform(*Mesh->GetMeshDescription(LOD.Key), FTransform(FVector(0, 0, ShiftZ / LOD.Value)));
+			Mesh->CommitMeshDescription(LOD.Key);
+		}
+		if (HiRes)
+		{
+			Mesh->ModifyHiResMeshDescription();
+			FStaticMeshOperations::ApplyTransform(*Mesh->GetHiResMeshDescription(), FTransform(FVector(0, 0, ShiftZ / HiResScaleZ)));
+			Mesh->CommitHiResMeshDescription();
+		}
+		const FVector Shift(0, 0, ShiftZ);
+		if (ShiftZ > 0.0)
+		{
+			for (UStaticMeshSocket* Socket : Mesh->Sockets)
+			{
+				if (!Socket) continue;
+				Socket->Modify();
+				Socket->RelativeLocation += Shift;
+			}
+		}
+		if (Body)
+		{
+			Body->Modify();
+			auto TranslateShapes = [&Shift](auto& Shapes)
+			{
+				for (auto& Shape : Shapes)
+				{
+					FTransform Transform = Shape.GetTransform();
+					Transform.AddToTranslation(Shift);
+					Shape.SetTransform(Transform);
+				}
+			};
+			TranslateShapes(Body->AggGeom.SphereElems);
+			TranslateShapes(Body->AggGeom.BoxElems);
+			TranslateShapes(Body->AggGeom.SphylElems);
+			TranslateShapes(Body->AggGeom.TaperedCapsuleElems);
+			TranslateShapes(Body->AggGeom.ConvexElems);
+			Body->InvalidatePhysicsData();
+		}
+		Mesh->PostEditChange();
+		FStaticMeshCompilingManager::Get().FinishCompilation({ Mesh });
+		const TOptional<double> RenderAfter = ReadStaticMeshRenderMinimumZ(*Mesh);
+		if (!RenderAfter.IsSet()) return MakeErrorJson(TEXT("No readable render vertices after the mesh rebuild."));
+		Result->SetNumberField(TEXT("render_minimum_z"), RenderAfter.GetValue());
+		if (RenderAfter.GetValue() < -UE_KINDA_SMALL_NUMBER)
+			return MakeErrorJson(FString::Printf(TEXT("The rebuilt mesh still contains render vertices below zero (%.6f)."), RenderAfter.GetValue()));
+	}
+	const bool bWritePackage = bSaveAssets && (bRebuild || Mesh->GetOutermost()->IsDirty());
+	if (bWritePackage && !SaveAsset(Mesh, Error))
+		return MakeErrorJson(Error);
+	Result->SetBoolField(TEXT("saved"), bWritePackage);
+	return ToJsonString(Result);
+}
+
+FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, const FString& UnitDataJson, bool bSaveAssets)
+{
+	TSharedPtr<FJsonObject> Request = ParseObject(UnitDataJson);
+	const TSharedPtr<FJsonObject>* MeshOptions = nullptr;
+	bool bRebaseStaticMesh = false;
+	if (Request.IsValid() && Request->TryGetObjectField(TEXT("options"), MeshOptions)
+		&& (*MeshOptions)->TryGetBoolField(TEXT("rebase_static_mesh_to_ground"), bRebaseStaticMesh) && bRebaseStaticMesh)
+	{
+		if (Request->Values.Num() != 1) return MakeErrorJson(TEXT("Send the static mesh pivot edit as its own unit write."));
+		bool bDryRun = false;
+		(*MeshOptions)->TryGetBoolField(TEXT("dry_run"), bDryRun);
+		return RebaseStaticUnitMeshToGround(UnitPath, bDryRun, bSaveAssets);
+	}
+	auto MergeRoot = Request;
 	if (!MergeRoot.IsValid())
 	{
 		return MakeErrorJson(TEXT("UnitDataJson is not valid JSON"));
@@ -2729,120 +3240,314 @@ FString UMassBattleUnitMCPApi::MCP_UnitPlanMergeUpdate(const FString& UnitPath, 
 		return MakeErrorJson(Error);
 	}
 
+	auto* Source = Unit->GetTypedOuter<AMassBattleUnitSource>();
+	FString Model, Digest;
+	bool bBake = false;
+	const bool bHasBake = MergeRoot->TryGetBoolField(TEXT("bake_render_scale"), bBake);
+	const bool bHasModel = MergeRoot->TryGetStringField(TEXT("source_glb"), Model);
+	if (!Source && (bHasModel || bHasBake)) return MakeErrorJson(TEXT("Export requires a source BP."));
+	MergeRoot->RemoveField(TEXT("source_glb"));
+	MergeRoot->RemoveField(TEXT("bake_render_scale"));
+	if (bHasModel)
+	{
+		if (!FPaths::GetExtension(Model).Equals(TEXT("glb"), ESearchCase::IgnoreCase) || !FPaths::FileExists(Model))
+			return MakeErrorJson(TEXT("Missing GLB source file."));
+		const auto Hash = FMD5Hash::HashFile(*Model);
+		if (!Hash.IsValid()) return MakeErrorJson(TEXT("Cannot read GLB source."));
+		Digest = LexToString(Hash);
+	}
 	TSharedPtr<FJsonObject> Options = ExtractMergeOptions(MergeRoot);
 	TArray<TSharedPtr<FJsonValue>> MergeErrors;
 	TArray<TSharedPtr<FJsonObject>> Patches = BuildUnionMergePatches(Unit, MergeRoot, Options, MergeErrors);
-	AMassBattleUnitSource* Source = Unit->GetTypedOuter<AMassBattleUnitSource>();
 	FString ExportPath;
-	const bool bChangeExportPath = Source && MergeRoot->TryGetStringField(TEXT("export_path"), ExportPath);
-	if (Patches.IsEmpty() && MergeErrors.IsEmpty() && !bChangeExportPath)
+	const bool bChangeExportPath = Source && MergeRoot->TryGetStringField(TEXT("export_path"), ExportPath) && Source->ExportPath != ExportPath;
+	if (Patches.IsEmpty() && MergeErrors.IsEmpty() && !bChangeExportPath && !Source)
 	{
 		return MakeErrorJson(TEXT("UnitDataJson does not contain any mergeable unit fields"));
 	}
 
-	bool bHasError = !MergeErrors.IsEmpty();
-	TArray<TSharedPtr<FJsonValue>> Diff = BuildPatchDiffArray(Unit, Patches, bHasError);
-	if (!MergeErrors.IsEmpty())
-	{
-		bHasError = true;
-	}
-
-	TSharedPtr<FJsonObject> Plan = BuildPlanBase(TEXT("merge_update_unit"));
-	bool bPropertiesOnly = false;
+	TArray<TSharedPtr<FJsonValue>> Diff;
+	TSet<FString> Changes, ExportOnly;
+	TStrongObjectPtr<UObject> Staged(DuplicateObject(Unit, GetTransientPackage()));
+	if (!CollectUnitDelta(Unit, Staged.Get(), Patches, Changes, ExportOnly, Diff, Error))
+		AddMergeError(MergeErrors, TEXT("Data"), Error);
+	const bool bModelChanged = Source && bHasModel && !IsSourceModelCurrent(Source, Digest);
+	const bool bBakeChanged = Source && bHasBake && Source->bBakeRenderScale != bBake;
+	bool bPropertiesOnly = false, bDryRun = false;
 	Options->TryGetBoolField(TEXT("properties_only"), bPropertiesOnly);
-	Plan->SetBoolField(TEXT("properties_only"), bPropertiesOnly);
-	if (bChangeExportPath) Plan->SetStringField(TEXT("export_path"), ExportPath);
-	Plan->SetStringField(TEXT("target_path"), UnitPath);
-	Plan->SetStringField(TEXT("merge_semantics"), TEXT("union: only JSON fields present in UnitDataJson are written; omitted fields remain unchanged."));
-	Plan->SetArrayField(TEXT("patches"), CopyPatchesToJsonValues(Patches));
-	Plan->SetArrayField(TEXT("diff"), Diff);
-	Plan->SetArrayField(TEXT("merge_errors"), MergeErrors);
-	Plan->SetBoolField(TEXT("applicable"), !bHasError);
+	Options->TryGetBoolField(TEXT("dry_run"), bDryRun);
+	const bool bUnchanged = (!Source || Source->ExportedUnit) && Diff.IsEmpty() && !bModelChanged && !bBakeChanged && !bChangeExportPath;
+	if (!MergeErrors.IsEmpty() || bDryRun || bUnchanged)
+	{
+		auto Result = MakeSuccess();
+		Result->SetBoolField(TEXT("success"), MergeErrors.IsEmpty());
+		Result->SetBoolField(TEXT("applicable"), MergeErrors.IsEmpty());
+		Result->SetBoolField(TEXT("no_change"), bUnchanged && MergeErrors.IsEmpty());
+		Result->SetStringField(TEXT("asset_path"), Source ? GetObjectPathString(Source->ExportedUnit) : Unit->GetPathName());
+		Result->SetBoolField(TEXT("saved"), false);
+		Result->SetBoolField(TEXT("model_reimported"), false);
+		Result->SetBoolField(TEXT("vat_rebaked"), false);
+		Result->SetArrayField(TEXT("diff"), Diff);
+		Result->SetArrayField(TEXT("applied_diff"), {});
+		Result->SetArrayField(TEXT("merge_errors"), MergeErrors);
+		if (!MergeErrors.IsEmpty()) Result->SetStringField(TEXT("error"), ToJsonString(MergeErrors[0]->AsObject()));
+		return ToJsonString(Result);
+	}
+	UObject* Target = Unit;
+	TArray<UObject*> Imported;
+	if (bModelChanged)
+	{
+		FPreviewScene Scene{FPreviewScene::ConstructionValues()};
+		auto* VAT = Source->VATData.Get();
+		auto* Blueprint = CastChecked<UBlueprint>(Source->GetSourceAsset());
+		const FString Folder = FPackageName::GetLongPackagePath(Source->ExportPath);
+		const FString SceneFolder = UnitSceneFolder(Source, Digest);
+		const FString ModelName = TEXT("BP_Scene");
+		const FString ModelPackage = SceneFolder / ModelName;
+		auto* Visual = LoadObject<UBlueprint>(nullptr, *(ModelPackage + TEXT(".") + ModelName), nullptr, LOAD_NoWarn);
+		TArray<AActor*> SceneActors;
+		const FTransform ModelSpace = ReleaseToUnitSpace();
+		{
+			UE::Interchange::FScopedSourceData File(Model);
+			FImportAssetParameters Params;
+			Params.bIsAutomated = true;
+			Params.bReplaceExisting = true;
+			Params.ImportLevel = Scene.GetWorld()->PersistentLevel;
+			// The BP already owns a model directory. Repeating the filename can
+			// truncate distinct scene node names to the same UE package name.
+			for (auto* Pipeline : UInterchangeProjectSettingsScript::GetPipelineStackFromSourceData(true, File.GetSourceData()))
+			{
+				if (auto* Assets = Cast<UInterchangeGenericAssetsPipeline>(Pipeline))
+				{
+					Assets->bSceneNameSubFolder = false;
+					Assets->bAssetTypeSubFolders = true;
+				}
+				Params.OverridePipelines.Add(FSoftObjectPath(Pipeline));
+			}
+			Params.OnSceneObjectDoneNative.BindLambda([&](UObject* Object)
+			{
+				if (AActor* Actor = Cast<AActor>(Object)) SceneActors.AddUnique(Actor);
+			});
+			Params.OnAssetsImportDoneNative.BindLambda([&](const TArray<UObject*>& Assets) { Imported = Assets; });
+			if (!UInterchangeManager::GetInterchangeManager().ImportScene(SceneFolder, File.GetSourceData(), Params))
+				return MakeErrorJson(TEXT("UE could not import the GLB scene."));
 
-	FString PlanPath;
-	if (!SavePlan(Plan, PlanPath, Error))
+		}
+		if (SceneActors.IsEmpty()) return MakeErrorJson(TEXT("Interchange returned no scene actors."));
+		USkeletalMesh* ModelMesh = nullptr;
+		FBox Bounds(ForceInit);
+		for (AActor* Actor : SceneActors)
+		{
+			Bounds += Actor->GetComponentsBoundingBox(true).TransformBy(ModelSpace);
+			for (USkeletalMeshComponent* Component : TInlineComponentArray<USkeletalMeshComponent*>(Actor))
+			{
+				auto* Asset = Component->GetSkeletalMeshAsset();
+				if (!Asset) continue;
+				if (!ModelMesh || Asset->GetRefSkeleton().FindBoneIndex(TEXT("Traverse")) != INDEX_NONE)
+					ModelMesh = Asset;
+				for (UObject* ImportedObject : Imported)
+				{
+					auto* Clip = Cast<UAnimSequence>(ImportedObject);
+					if (Clip && Clip->GetSkeleton() == Asset->GetSkeleton() && Clip->GetName().Contains(TEXT("Idle")))
+					{
+						Component->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+						Component->AnimationData.AnimToPlay = Clip;
+						break;
+					}
+				}
+			}
+		}
+		if (!ModelMesh) return MakeErrorJson(TEXT("The unit scene contains no skinned model."));
+		auto& ModelUnit = *CastChecked<UMassBattleAgentConfigDataAsset>(Staged.Get());
+		auto* Fragment = FindSingleTurret(ModelUnit);
+		auto* Shared = Fragment ? Fragment->GetMutablePtr<FMBSTSingleTurretShared>() : nullptr;
+		UClass* RendererClass = ModelUnit.Visualize.RendererClass.LoadSynchronous();
+		auto* Mesh = RendererClass ? RendererClass->GetDefaultObject<AMassBattleAgentRenderer>()->AgentMesh.Get() : nullptr;
+		if (Shared && (!Mesh || Folder.IsEmpty() || !Mesh->GetPathName().StartsWith(Folder + TEXT("/"))))
+			return MakeErrorJson(TEXT("The renderer mesh must belong to the exported unit."));
+		if (Shared)
+		{
+			UE::Interchange::FScopedSourceData SceneSource(Model);
+			UE::Interchange::FScopedTranslator Reader(SceneSource.GetSourceData());
+			UE::Interchange::FScopedBaseNodeContainer SceneNodes;
+			auto* Nodes = SceneNodes.GetBaseNodeContainer();
+			if (!Reader.GetTranslator() || !Reader.GetTranslator()->Translate(*Nodes))
+				return MakeErrorJson(TEXT("Interchange could not load the model scene."));
+			TMap<FString, FTransform> Pose;
+			Nodes->IterateNodesOfType<UInterchangeSceneNode>([&](const FString&, UInterchangeSceneNode* Node)
+			{
+				FTransform Transform;
+				if (Node->GetCustomGlobalTransform(Nodes, ModelSpace, Transform))
+					Pose.Add(Node->GetDisplayLabel(), Transform);
+			});
+			const auto* Yaw = Pose.Find(Pose.Contains(TEXT("Traverse")) ? TEXT("Traverse") : TEXT("Turret_Yaw"));
+			const auto* Pitch = Pose.Find(Pose.Contains(TEXT("Elevation")) ? TEXT("Elevation") : TEXT("Gun_Pitch"));
+			const auto* End = Pose.Find(TEXT("FX_Muzzle"));
+			if (!Yaw || !Pitch || !End)
+				return MakeErrorJson(FString::Printf(TEXT("Incomplete model attachment nodes (%d scene nodes)."), Pose.Num()));
+			const FString Name = Mesh->GetName() + TEXT("_Layout");
+			const FString Package = Folder / TEXT("Data") / Name;
+			auto* Layout = LoadObject<UMBSTSingleTurretAsset>(nullptr, *(Package + TEXT(".") + Name), nullptr, LOAD_NoWarn);
+			if (!Layout)
+			{
+				Layout = NewObject<UMBSTSingleTurretAsset>(CreatePackage(*Package), FName(*Name), RF_Public | RF_Standalone);
+				FAssetRegistryModule::AssetCreated(Layout);
+			}
+			Layout->Modify();
+			Layout->ArticulatedMesh = Mesh;
+			Layout->bBodyUsesVAT = VAT != nullptr;
+			if (!VAT && !UMBSTSingleTurretEditorLibrary::RefreshRigidGeometry(Layout, ModelMesh, Error))
+				return MakeErrorJson(Error);
+			const FVector Forward = (End->GetLocation() - Pitch->GetLocation()).GetSafeNormal();
+			if (Forward.IsNearlyZero()) return MakeErrorJson(TEXT("Scene attachment direction is undefined."));
+			const FTransform EffectSocket(Forward.Rotation(), End->GetLocation());
+			Layout->MuzzleTransformObjectSpace = FTransform3f(EffectSocket);
+			if (!UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourcePositions(Layout, Yaw->GetLocation(), Pitch->GetLocation(), End->GetLocation(), Error))
+				return MakeErrorJson(Error);
+			Source->TurretPivot->SetRelativeTransform(*Yaw);
+			Source->BarrelPivot->SetRelativeTransform(Pitch->GetRelativeTransform(*Yaw));
+			Source->Muzzle->SetRelativeTransform(EffectSocket.GetRelativeTransform(*Pitch));
+			Shared->Layout = Layout;
+			Changes.Add(TEXT("ExtraData.MutableSharedFragments"));
+			Imported.Add(Layout);
+			Imported.Add(Mesh);
+		}
+		if (!Visual)
+		{
+			Visual = FKismetEditorUtilities::CreateBlueprint(AMassBattleSceneModel::StaticClass(), CreatePackage(*ModelPackage),
+				FName(*ModelName), BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+			if (!Visual) return MakeErrorJson(TEXT("Cannot create the scene blueprint."));
+			FAssetRegistryModule::AssetCreated(Visual);
+		}
+		{
+			Visual->Modify();
+			auto* Script = Visual->SimpleConstructionScript.Get();
+			const TArray<USCS_Node*> PreviousNodes = Script->GetAllNodes();
+			for (int32 Index = PreviousNodes.Num() - 1; Index >= 0; --Index)
+				Script->RemoveNode(PreviousNodes[Index], false);
+			auto* Root = Script->CreateNode(USceneComponent::StaticClass(), TEXT("ModelSpace"));
+			Root->SetParent(GetDefault<AMassBattleSceneModel>()->GetRootComponent());
+			Script->AddNode(Root);
+			CastChecked<USceneComponent>(Root->ComponentTemplate)->SetRelativeTransform(ModelSpace);
+			// Harvest at the imported origin. HarvestBlueprintFromActors recenters the selection.
+			TArray<UActorComponent*> Components;
+			for (AActor* Actor : SceneActors)
+				for (USceneComponent* Component : TInlineComponentArray<USceneComponent*>(Actor))
+					if (!Component->IsVisualizationComponent()) Components.Add(Component);
+			FKismetEditorUtilities::FAddComponentsToBlueprintParams Harvest;
+			Harvest.OptionalNewRootNode = Root;
+			Harvest.HarvestMode = FKismetEditorUtilities::EAddComponentToBPHarvestMode::Havest_AppendOwnerName;
+			FKismetEditorUtilities::AddComponentsToBlueprint(Visual, Components, Harvest);
+			FKismetEditorUtilities::CompileBlueprint(Visual);
+		}
+		if (!Visual || !Visual->GeneratedClass || Visual->Status == BS_Error)
+			return MakeErrorJson(TEXT("UE could not create the model blueprint from the imported scene."));
+		TArray<UMeshComponent*> ImportedParts;
+		for (AActor* Actor : SceneActors)
+			ImportedParts.Append(ModelGeometry(Actor));
+		FActorSpawnParameters Preview;
+		Preview.ObjectFlags = RF_Transient;
+		Preview.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		const FString SceneError = VerifyModel(ImportedParts, Scene.GetWorld()->SpawnActor<AActor>(
+			Visual->GeneratedClass, FTransform::Identity, Preview), ModelSpace);
+		if (!SceneError.IsEmpty()) return MakeErrorJson(SceneError);
+		Imported.AddUnique(Visual);
+		Source->Modify();
+		Source->Body->SetStaticMesh(nullptr);
+		Source->Turret->SetStaticMesh(nullptr);
+		Source->Barrel->SetStaticMesh(nullptr);
+		Source->Model->SetRelativeTransform(FTransform::Identity);
+		Source->Model->SetChildActorClass(Visual->GeneratedClass.Get());
+		ModelUnit.Visualize.Transform.SetRotation(FQuat4f::Identity);
+		Changes.Add(TEXT("Visualize.Transform"));
+		ModelUnit.Visualize.SoftBindingActorClass = Visual->GeneratedClass.Get();
+		Changes.Add(TEXT("Visualize.SoftBindingActorClass"));
+		// The source and Mass both instantiate the same scene class.
+		auto* SCS = Blueprint->SimpleConstructionScript.Get();
+		const TArray<USCS_Node*> Nodes = SCS->GetAllNodes();
+		for (auto* Node : Nodes)
+			if (Node->ComponentTemplate->IsA<UMeshComponent>())
+				SCS->RemoveNodeAndPromoteChildren(Node);
+		Source->VATDriver = FComponentReference();
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+		Source = AMassBattleUnitSource::Resolve(Blueprint);
+		if (!Source || !Source->UnitData) return MakeErrorJson(TEXT("Cannot resolve the imported source BP."));
+		Target = Source->UnitData;
+		if (Bounds.IsValid)
+		{
+			const FVector Size = Bounds.GetSize() * FVector(ModelUnit.Visualize.Transform.GetScale3D()) * ModelUnit.Scaling.Scale;
+			if (!Changes.Contains(TEXT("Collider.Radius"))) ModelUnit.Collider.Radius = Size.Y * 0.5;
+			if (!Changes.Contains(TEXT("Collider.Height"))) ModelUnit.Collider.Height = Size.Z;
+			Changes.Add(TEXT("Collider.Radius"));
+			Changes.Add(TEXT("Collider.Height"));
+		}
+	}
+	const bool PreviousBake = Source && Source->bBakeRenderScale;
+	const FString PreviousDestination = Source ? Source->ExportPath : FString();
+	TStrongObjectPtr<UObject> PreviousData(Source && (!Changes.IsEmpty() || bModelChanged)
+		? DuplicateObject(Target, GetTransientPackage()) : nullptr);
+	if (!Changes.IsEmpty())
+	{
+		Target->Modify();
+		for (const FString& Path : Changes)
+		{
+			if (!CopyUnitField(Staged.Get(), Target, Path)) return MakeErrorJson(Path);
+		}
+	}
+	if (Source)
+	{
+		Changes.Append(ExportOnly);
+		if (bBakeChanged)
+		{
+			Source->Modify();
+			Source->bBakeRenderScale = bBake;
+			for (const TCHAR* Field : {TEXT("Scaling.Scale"), TEXT("Visualize.Transform"), TEXT("Visualize.RendererClass"), TEXT("Collider.Radius"), TEXT("Collider.Height")})
+				Changes.Add(Field);
+		}
+		const bool bMove = bChangeExportPath;
+		if (bMove)
+		{
+			Source->Modify();
+			Source->ExportPath = ExportPath;
+		}
+		const FString PreviousDigest = Source->SourceModelDigest;
+		if (bModelChanged)
+		{
+			Source->Modify();
+			Source->SourceModelDigest = Digest;
+		}
+		const FString Result = UpdateSource(Source, bSaveAssets, bModelChanged, bMove ? nullptr : &Changes, Imported);
+		if (!ParseObject(Result)->GetBoolField(TEXT("success")))
+		{
+			Source->SourceModelDigest = PreviousDigest;
+			Source->bBakeRenderScale = PreviousBake;
+			Source->ExportPath = PreviousDestination;
+			if (PreviousData.IsValid())
+				for (const FString& Path : Changes) CopyUnitField(PreviousData.Get(), Target, Path);
+		}
+		return Result;
+	}
+	if (!bPropertiesOnly)
+	{
+		if (!ApplyHealthBarDefaults(Unit, bSaveAssets, Error)) return MakeErrorJson(Error);
+	}
+	if (!Changes.IsEmpty() && bSaveAssets && !SaveAsset(Target, Error))
 	{
 		return MakeErrorJson(Error);
 	}
 
+	TSharedPtr<FJsonObject> Audit = MakeShared<FJsonObject>();
+	Audit->SetStringField(TEXT("timestamp_utc"), FDateTime::UtcNow().ToIso8601());
+	Audit->SetStringField(TEXT("type"), TEXT("unit_write"));
+	Audit->SetStringField(TEXT("asset_path"), Target->GetPathName());
+	Audit->SetArrayField(TEXT("diff"), Diff);
+	if (!Changes.IsEmpty()) AppendAuditRecord(Audit);
+
 	TSharedPtr<FJsonObject> Root = MakeSuccess();
-	Root->SetStringField(TEXT("plan_id"), Plan->GetStringField(TEXT("plan_id")));
-	Root->SetStringField(TEXT("plan_path"), PlanPath);
-	Root->SetStringField(TEXT("merge_semantics"), Plan->GetStringField(TEXT("merge_semantics")));
-	Root->SetBoolField(TEXT("properties_only"), bPropertiesOnly);
-	Root->SetBoolField(TEXT("applicable"), !bHasError);
-	Root->SetArrayField(TEXT("diff"), Diff);
-	Root->SetArrayField(TEXT("merge_errors"), MergeErrors);
+	Root->SetStringField(TEXT("asset_path"), Target->GetPathName());
+	Root->SetBoolField(TEXT("saved"), bSaveAssets && !Changes.IsEmpty());
+	Root->SetArrayField(TEXT("applied_diff"), Diff);
 	return ToJsonString(Root);
-}
-
-FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, const FString& UnitDataJson, bool bSaveAssets)
-{
-	TSharedPtr<FJsonObject> Request = ParseObject(UnitDataJson);
-	bool bUpdateExport = false;
-	bool bRebakeVAT = true;
-	AMassBattleUnitSource* Source = nullptr;
-	FString DataJson = UnitDataJson;
-	if (Request.IsValid() && Request->TryGetBoolField(TEXT("update_export"), bUpdateExport) && bUpdateExport)
-	{
-		Source = AMassBattleUnitSource::Resolve(FSoftObjectPath(NormalizeObjectPath(UnitPath)).TryLoad());
-		if (!Source) return MakeErrorJson(TEXT("update_export requires a Unit Source asset."));
-		Request->RemoveField(TEXT("update_export"));
-		Request->TryGetBoolField(TEXT("rebake_vat"), bRebakeVAT);
-		Request->RemoveField(TEXT("rebake_vat"));
-		if (Request->Values.IsEmpty()) return UpdateSource(Source, bSaveAssets, bRebakeVAT);
-		DataJson = ToJsonString(Request);
-	}
-	const FString PlanResult = MCP_UnitPlanMergeUpdate(UnitPath, DataJson);
-	TSharedPtr<FJsonObject> PlanResultJson = ParseObject(PlanResult);
-	if (!PlanResultJson.IsValid() || !PlanResultJson->GetBoolField(TEXT("success")))
-	{
-		return PlanResult;
-	}
-
-	bool bApplicable = false;
-	PlanResultJson->TryGetBoolField(TEXT("applicable"), bApplicable);
-	if (!bApplicable)
-	{
-		return PlanResult;
-	}
-
-	const FString PlanId = PlanResultJson->GetStringField(TEXT("plan_id"));
-	bool bPropertiesOnly = false;
-	PlanResultJson->TryGetBoolField(TEXT("properties_only"), bPropertiesOnly);
-	if (Source && bPropertiesOnly)
-	{
-		const FString Destination = Source->ExportPath.IsEmpty()
-			? GetDefault<UMassBattleUnitSourceSettings>()->ExportRoot / Source->GetSourceAsset()->GetName()
-			: Source->ExportPath;
-		FString Error;
-		UMassBattleAgentConfigDataAsset* ExportedUnit = LoadUnit(Destination, Error);
-		if (!ExportedUnit || ExportedUnit->GetTypedOuter<AMassBattleUnitSource>())
-			return MakeErrorJson(TEXT("A property-only export requires an existing game Unit."));
-		const FString ExportedPath = ExportedUnit->GetPathName();
-		const FString ExportPlanResult = MCP_UnitPlanMergeUpdate(ExportedPath, DataJson);
-		const TSharedPtr<FJsonObject> ExportPlan = ParseObject(ExportPlanResult);
-		bool bExportApplicable = false;
-		if (!ExportPlan.IsValid() || !ExportPlan->TryGetBoolField(TEXT("applicable"), bExportApplicable) || !bExportApplicable)
-			return ExportPlanResult;
-
-		Source->Modify();
-		Source->ExportedUnit = ExportedUnit;
-		const FString SourceResult = MCP_UnitApplyPlan(PlanId, bSaveAssets);
-		if (!ParseObject(SourceResult)->GetBoolField(TEXT("success"))) return SourceResult;
-		const FString ExportResult = MCP_UnitApplyPlan(ExportPlan->GetStringField(TEXT("plan_id")), bSaveAssets);
-		const TSharedPtr<FJsonObject> Export = ParseObject(ExportResult);
-		if (!Export.IsValid() || !Export->GetBoolField(TEXT("success"))) return ExportResult;
-		Export->SetStringField(TEXT("asset_path"), ExportedPath);
-		Export->SetBoolField(TEXT("vat_rebaked"), false);
-		Export->SetBoolField(TEXT("properties_only"), true);
-		return ToJsonString(Export);
-	}
-	const bool bDeferredExport = Source && !bRebakeVAT;
-	const FString Applied = MCP_UnitApplyPlan(PlanId, bDeferredExport ? false : bSaveAssets);
-	const TSharedPtr<FJsonObject> AppliedJson = ParseObject(Applied);
-	return Source && (!bSaveAssets || bDeferredExport) && AppliedJson.IsValid() && AppliedJson->GetBoolField(TEXT("success"))
-		? UpdateSource(Source, bSaveAssets, bRebakeVAT) : Applied;
 }
 
 FString UMassBattleUnitMCPApi::MCP_UnitCreate(const FString& CreateSpecJson, bool bSaveAssets)
@@ -2866,6 +3571,10 @@ FString UMassBattleUnitMCPApi::MCP_UnitCreate(const FString& CreateSpecJson, boo
 			Template = LoadUnit(TemplatePath, Error);
 			if (!Template) return MakeErrorJson(Error);
 		}
+		bool bBindExisting = false;
+		Spec->TryGetBoolField(TEXT("bind_existing_unit"), bBindExisting);
+		if (bBindExisting && (!Template || Template->GetTypedOuter<AMassBattleUnitSource>()))
+			return MakeErrorJson(TEXT("Binding requires an existing runtime unit."));
 		FString VatPath;
 		UMassBattleATTDataAsset* VatData = nullptr;
 		if (Spec->TryGetStringField(TEXT("vat_data_asset"), VatPath))
@@ -2897,6 +3606,11 @@ FString UMassBattleUnitMCPApi::MCP_UnitCreate(const FString& CreateSpecJson, boo
 			UEngine::CopyPropertiesForUnrelatedObjects(Template, Source->UnitData, CopyOptions);
 		}
 		Spec->TryGetStringField(TEXT("export_path"), Source->ExportPath);
+		if (bBindExisting)
+		{
+			Source->ExportedUnit = Template;
+			Source->ExportPath = Template->GetOutermost()->GetName();
+		}
 		const TSharedPtr<FJsonObject>* InitialData = nullptr;
 		if (Spec->TryGetObjectField(TEXT("unit_data"), InitialData))
 		{
@@ -3321,144 +4035,6 @@ FString UMassBattleUnitMCPApi::MCP_UnitCreate(const FString& CreateSpecJson, boo
 	return ToJsonString(Root);
 }
 
-FString UMassBattleUnitMCPApi::MCP_UnitPreviewDiff(const FString& PlanId)
-{
-	FString Error;
-	TSharedPtr<FJsonObject> Plan = LoadPlan(PlanId, Error);
-	if (!Plan.IsValid())
-	{
-		return MakeErrorJson(Error);
-	}
-
-	TSharedPtr<FJsonObject> Root = MakeSuccess();
-	FString PlanIdValue;
-	FString Type;
-	bool bApplicable = false;
-	Plan->TryGetStringField(TEXT("plan_id"), PlanIdValue);
-	Plan->TryGetStringField(TEXT("type"), Type);
-	Plan->TryGetBoolField(TEXT("applicable"), bApplicable);
-	Root->SetStringField(TEXT("plan_id"), PlanIdValue);
-	Root->SetStringField(TEXT("type"), Type);
-	Root->SetBoolField(TEXT("applicable"), bApplicable);
-
-	const TArray<TSharedPtr<FJsonValue>>* Diff = nullptr;
-	if (Plan->TryGetArrayField(TEXT("diff"), Diff))
-	{
-		Root->SetArrayField(TEXT("diff"), *Diff);
-	}
-	if (Plan->TryGetArrayField(TEXT("diff_from_template"), Diff))
-	{
-		Root->SetArrayField(TEXT("diff_from_template"), *Diff);
-	}
-
-	Root->SetObjectField(TEXT("plan"), Plan);
-	return ToJsonString(Root);
-}
-
-FString UMassBattleUnitMCPApi::MCP_UnitApplyPlan(const FString& PlanId, bool bSaveAssets)
-{
-	FString Error;
-	TSharedPtr<FJsonObject> Plan = LoadPlan(PlanId, Error);
-	if (!Plan.IsValid())
-	{
-		return MakeErrorJson(Error);
-	}
-
-	bool bApplicable = false;
-	Plan->TryGetBoolField(TEXT("applicable"), bApplicable);
-	if (!bApplicable)
-	{
-		return MakeErrorJson(TEXT("Plan is not applicable. Inspect diff errors first."));
-	}
-
-	bool bPropertiesOnly = false;
-	Plan->TryGetBoolField(TEXT("properties_only"), bPropertiesOnly);
-	FString Type;
-	Plan->TryGetStringField(TEXT("type"), Type);
-
-	if (Type == TEXT("delete_unit"))
-	{
-		TSharedPtr<FJsonObject> DeleteRoot;
-		if (!ApplyDeletePlan(Plan, PlanId, DeleteRoot, Error))
-		{
-			return MakeErrorJson(Error);
-		}
-		return ToJsonString(DeleteRoot);
-	}
-
-	UObject* Target = nullptr;
-	if (Type == TEXT("update_unit") || Type == TEXT("merge_update_unit"))
-	{
-		FString TargetPath;
-		Plan->TryGetStringField(TEXT("target_path"), TargetPath);
-		Target = LoadUnit(TargetPath, Error);
-		if (!Target)
-		{
-			return MakeErrorJson(Error);
-		}
-	}
-	else
-	{
-		return MakeErrorJson(FString::Printf(TEXT("Unsupported plan type: %s"), *Type));
-	}
-
-	TArray<TSharedPtr<FJsonObject>> Patches;
-	for (const TSharedPtr<FJsonValue>& Value : ParseArrayField(Plan, TEXT("patches")))
-	{
-		TSharedPtr<FJsonObject> Patch = Value->AsObject();
-		if (Patch.IsValid())
-		{
-			Patches.Add(Patch);
-		}
-	}
-
-	TArray<TSharedPtr<FJsonValue>> AppliedDiffs;
-	for (const TSharedPtr<FJsonObject>& Patch : Patches)
-	{
-		FPatchPreview Preview;
-		if (!ApplyPatch(Target, Patch, false, Preview))
-		{
-			return MakeErrorJson(Preview.Error);
-		}
-		AppliedDiffs.Add(MakeShared<FJsonValueObject>(PatchPreviewToJson(Preview)));
-	}
-
-	if (AMassBattleUnitSource* Source = Target->GetTypedOuter<AMassBattleUnitSource>())
-	{
-		Plan->TryGetStringField(TEXT("export_path"), Source->ExportPath);
-		FBlueprintEditorUtils::MarkBlueprintAsModified(CastChecked<UBlueprint>(Source->GetSourceAsset()));
-		if (bSaveAssets && !bPropertiesOnly)
-		{
-			const FString Result = UpdateSource(Source, true);
-			Source->LastReport = Result;
-			if (!ParseObject(Result)->GetBoolField(TEXT("success"))) return Result;
-		}
-	}
-	if (UMassBattleAgentConfigDataAsset* Unit = Cast<UMassBattleAgentConfigDataAsset>(Target);
-		!bPropertiesOnly && Unit && !Unit->GetTypedOuter<AMassBattleUnitSource>())
-	{
-		if (!ApplyHealthBarDefaults(Unit, bSaveAssets, Error)) return MakeErrorJson(Error);
-	}
-	if (bSaveAssets && !SaveAsset(Target, Error))
-	{
-		return MakeErrorJson(Error);
-	}
-
-	TSharedPtr<FJsonObject> Audit = MakeShared<FJsonObject>();
-	Audit->SetStringField(TEXT("timestamp_utc"), FDateTime::UtcNow().ToIso8601());
-	Audit->SetStringField(TEXT("plan_id"), PlanId);
-	Audit->SetStringField(TEXT("type"), Type);
-	Audit->SetStringField(TEXT("asset_path"), Target->GetPathName());
-	Audit->SetArrayField(TEXT("diff"), AppliedDiffs);
-	AppendAuditRecord(Audit);
-
-	TSharedPtr<FJsonObject> Root = MakeSuccess();
-	Root->SetStringField(TEXT("asset_path"), Target->GetPathName());
-	Root->SetBoolField(TEXT("saved"), bSaveAssets);
-	Root->SetArrayField(TEXT("applied_diff"), AppliedDiffs);
-	return ToJsonString(Root);
-}
-
 FString UMassBattleUnitMCPApi::MCP_UnitDeleteSoft(const FString& UnitPath, const FString& OptionsJson)
 {
 	if (AMassBattleUnitSource::Resolve(FSoftObjectPath(NormalizeObjectPath(UnitPath)).TryLoad()))
@@ -3524,7 +4100,7 @@ FString UMassBattleUnitMCPApi::MCP_UnitDeleteSoft(const FString& UnitPath, const
 	return ToJsonString(Root);
 }
 
-FString UMassBattleUnitMCPApi::MCP_UnitPlanDelete(const FString& UnitPath, const FString& OptionsJson)
+FString UMassBattleUnitMCPApi::MCP_UnitDelete(const FString& UnitPath, const FString& OptionsJson)
 {
 	TSharedPtr<FJsonObject> Options = ParseObject(OptionsJson);
 	if (!Options.IsValid())
@@ -3562,85 +4138,37 @@ FString UMassBattleUnitMCPApi::MCP_UnitPlanDelete(const FString& UnitPath, const
 	const bool bHasReferencers = !Referencers.IsEmpty();
 	const bool bApplicable = DeleteMode == TEXT("soft") || !bHasReferencers || bAllowReferenced;
 
-	TSharedPtr<FJsonObject> Plan = BuildPlanBase(TEXT("delete_unit"));
-	Plan->SetStringField(TEXT("target_path"), UnitPath);
-	Plan->SetStringField(TEXT("delete_mode"), DeleteMode);
-	Plan->SetBoolField(TEXT("delete_exported_unit"), bDeleteExported);
-	Plan->SetArrayField(TEXT("referencers"), Referencers);
-	Plan->SetBoolField(TEXT("allow_referenced"), bAllowReferenced);
-	Plan->SetBoolField(TEXT("force"), bForce);
-	Plan->SetBoolField(TEXT("applicable"), bApplicable);
-	Plan->SetStringField(TEXT("safety_note"), TEXT("Soft delete moves the asset to trash. Hard delete permanently deletes the asset and is blocked by referencers unless allow_referenced=true."));
+	auto DeleteRequest = MakeSuccess();
+	DeleteRequest->SetStringField(TEXT("target_path"), UnitPath);
+	DeleteRequest->SetStringField(TEXT("delete_mode"), DeleteMode);
+	DeleteRequest->SetBoolField(TEXT("delete_exported_unit"), bDeleteExported);
+	DeleteRequest->SetArrayField(TEXT("referencers"), Referencers);
+	DeleteRequest->SetBoolField(TEXT("allow_referenced"), bAllowReferenced);
+	DeleteRequest->SetBoolField(TEXT("force"), bForce);
+	DeleteRequest->SetBoolField(TEXT("applicable"), bApplicable);
+	DeleteRequest->SetStringField(TEXT("safety_note"), TEXT("Soft delete moves the asset to trash. Hard delete permanently deletes the asset and is blocked by referencers unless allow_referenced=true."));
 	if (DeleteMode == TEXT("soft"))
 	{
-		Plan->SetStringField(TEXT("trash_package_path"), TrashPackagePath);
-		Plan->SetStringField(TEXT("trash_asset_name"), TrashAssetName);
-		Plan->SetStringField(TEXT("trash_path"), TrashPath);
+		DeleteRequest->SetStringField(TEXT("trash_package_path"), TrashPackagePath);
+		DeleteRequest->SetStringField(TEXT("trash_asset_name"), TrashAssetName);
+		DeleteRequest->SetStringField(TEXT("trash_path"), TrashPath);
 	}
 	if (!bApplicable)
 	{
-		Plan->SetStringField(TEXT("blocked_reason"), TEXT("Hard delete has referencers and allow_referenced=false"));
-	}
-
-	FString PlanPath;
-	if (!SavePlan(Plan, PlanPath, Error))
-	{
-		return MakeErrorJson(Error);
-	}
-
-	TSharedPtr<FJsonObject> Root = MakeSuccess();
-	Root->SetStringField(TEXT("plan_id"), Plan->GetStringField(TEXT("plan_id")));
-	Root->SetStringField(TEXT("plan_path"), PlanPath);
-	Root->SetStringField(TEXT("target_path"), Unit->GetPathName());
-	Root->SetStringField(TEXT("delete_mode"), DeleteMode);
-	Root->SetBoolField(TEXT("applicable"), bApplicable);
-	Root->SetBoolField(TEXT("allow_referenced"), bAllowReferenced);
-	Root->SetBoolField(TEXT("force"), bForce);
-	Root->SetArrayField(TEXT("referencers"), Referencers);
-	if (DeleteMode == TEXT("soft"))
-	{
-		Root->SetStringField(TEXT("trash_path"), TrashPath);
-	}
-	if (!bApplicable)
-	{
-		Root->SetStringField(TEXT("blocked_reason"), TEXT("Hard delete has referencers and allow_referenced=false"));
-	}
-	return ToJsonString(Root);
-}
-
-FString UMassBattleUnitMCPApi::MCP_UnitDelete(const FString& UnitPath, const FString& OptionsJson)
-{
-	TSharedPtr<FJsonObject> Options = ParseObject(OptionsJson);
-	if (!Options.IsValid())
-	{
-		return MakeErrorJson(TEXT("OptionsJson is not valid JSON"));
+		DeleteRequest->SetStringField(TEXT("blocked_reason"), TEXT("Hard delete has referencers and allow_referenced=false"));
 	}
 
 	bool bDryRun = true;
 	Options->TryGetBoolField(TEXT("dry_run"), bDryRun);
-	const FString PlanResult = MCP_UnitPlanDelete(UnitPath, OptionsJson);
-	TSharedPtr<FJsonObject> PlanResultJson = ParseObject(PlanResult);
-	if (!PlanResultJson.IsValid() || !PlanResultJson->GetBoolField(TEXT("success")))
+	if (bDryRun || !bApplicable)
 	{
-		return PlanResult;
+		DeleteRequest->SetBoolField(TEXT("dry_run"), bDryRun);
+		DeleteRequest->SetBoolField(TEXT("would_delete"), bApplicable);
+		return ToJsonString(DeleteRequest);
 	}
-
-	if (bDryRun)
-	{
-		PlanResultJson->SetBoolField(TEXT("dry_run"), true);
-		PlanResultJson->SetBoolField(TEXT("would_delete"), true);
-		return ToJsonString(PlanResultJson);
-	}
-
-	bool bApplicable = false;
-	PlanResultJson->TryGetBoolField(TEXT("applicable"), bApplicable);
-	if (!bApplicable)
-	{
-		return PlanResult;
-	}
-
-	const FString PlanId = PlanResultJson->GetStringField(TEXT("plan_id"));
-	return MCP_UnitApplyPlan(PlanId, true);
+	TSharedPtr<FJsonObject> Result;
+	if (!DeleteUnitAssets(DeleteRequest, Result, Error)) return MakeErrorJson(Error);
+	return ToJsonString(Result);
 }
 
 FString UMassBattleUnitMCPApi::MCP_UnitFindAssets(const FString& QueryJson)
@@ -3739,9 +4267,7 @@ FString UMassBattleUnitMCPApi::MCP_UnitGetApiStatus()
 	Tools.Add(Tool(TEXT("MCP_UnitGetSchema"), TEXT("unit.schema"), TEXT("Expose editable schema and field roles.")));
 	Tools.Add(Tool(TEXT("MCP_UnitExport"), TEXT("unit.export"), TEXT("Export balance fields to CSV/JSON.")));
 	Tools.Add(Tool(TEXT("MCP_UnitCreate"), TEXT("unit.create"), TEXT("Create a unit from the default or specified template, then optionally apply initial unit data.")));
-	Tools.Add(Tool(TEXT("MCP_UnitPlanMergeUpdate"), TEXT("unit.plan"), TEXT("Plan a union-write and return its diff without mutating the unit.")));
-	Tools.Add(Tool(TEXT("MCP_UnitPreviewDiff"), TEXT("unit.plan"), TEXT("Preview a saved unit mutation plan and its complete diff.")));
-	Tools.Add(Tool(TEXT("MCP_UnitApplyPlan"), TEXT("unit.write"), TEXT("Apply a reviewed unit mutation plan and optionally save the unit.")));
+	Tools.Add(Tool(TEXT("MCP_UnitUpdateSource"), TEXT("unit.write"), TEXT("Run the source blueprint Export / Update action.")));
 	Tools.Add(Tool(TEXT("MCP_UnitMergeUpdate"), TEXT("unit.write"), TEXT("Union-write partial source-aligned JSON to an existing unit and optionally save.")));
 	Tools.Add(Tool(TEXT("MCP_UnitDeleteSoft"), TEXT("unit.lifecycle"), TEXT("Move a unit to trash after referencer scan.")));
 	Tools.Add(Tool(TEXT("MCP_UnitDelete"), TEXT("unit.delete"), TEXT("Delete a unit explicitly; dry_run=true by default.")));
@@ -3866,6 +4392,7 @@ FString UMassBattleStyleMCPApi::MCP_StylePlanOrganizeUnits(const FString& Option
 bool UMassBattleUnitMCPApi::ApplyHealthBarDefaults(UMassBattleAgentConfigDataAsset* Unit, bool bSaveAssets, FString& Error)
 {
 #if ENGINE_MAJOR_VERSION > 5 || ENGINE_MINOR_VERSION >= 8
+    if (!FSlateApplication::IsInitialized()) return true;
     const FString PolicyPath = FPaths::ProjectDir() / TEXT("MassBattleDataEditor/health_bar_policy.json");
     if (!FPaths::FileExists(PolicyPath)) return true;
     UClass* RendererClass = Unit ? Unit->Visualize.RendererClass.LoadSynchronous() : nullptr;

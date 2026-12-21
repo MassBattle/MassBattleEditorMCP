@@ -3,6 +3,8 @@
 #include "MassBattleUnitEditorMCPApi.h"
 
 #include "MassBattleATTDataAsset.h"
+#include "DataAssets/MassBattleAgentConfigDataAsset.h"
+#include "Rendering/MassBattleAgentRenderer.h"
 #include "AnimPose.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
@@ -25,9 +27,14 @@
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "MaterialEditingLibrary.h"
+#include "Math/Float16.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 #include "MeshDescription.h"
 #include "Misc/PackageName.h"
+#include "NiagaraEmitter.h"
+#include "NiagaraMeshRendererProperties.h"
+#include "NiagaraSystem.h"
 #include "ObjectTools.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "Rendering/SkeletalMeshRenderData.h"
@@ -754,7 +761,7 @@ static bool ReferenceComponentBoundsInRootSpace(
 
 static void DescribeComponents(FActorAssemblyContext& Context)
 {
-	TInlineComponentArray<UMeshComponent*> MeshComponents(Context.Actor);
+	TInlineComponentArray<UMeshComponent*> MeshComponents(Context.Actor, true);
 	MeshComponents.Sort([](const UMeshComponent& A, const UMeshComponent& B)
 	{
 		return A.GetName() < B.GetName();
@@ -810,6 +817,17 @@ static void DescribeComponents(FActorAssemblyContext& Context)
 
 		if (Context.RootSkeletalComponent && IsIncludedAssemblyMesh(MeshComponent, Context))
 		{
+			if (USkeletalMeshComponent* SkelComp = const_cast<USkeletalMeshComponent*>(Cast<USkeletalMeshComponent>(MeshComponent)))
+			{
+				const FName MuzzleName = SkelComp->DoesSocketExist(TEXT("MBST_Muzzle")) ? FName(TEXT("MBST_Muzzle")) : FName(TEXT("Muzzle"));
+				if (SkelComp->DoesSocketExist(MuzzleName))
+				{
+					SkelComp->RefreshBoneTransforms();
+					const FTransform SocketRelRoot = SkelComp->GetSocketTransform(MuzzleName, RTS_World).GetRelativeTransform(Context.RootSkeletalComponent->GetComponentTransform());
+					Description->SetStringField(TEXT("muzzle_socket"), MuzzleName.ToString());
+					Description->SetObjectField(TEXT("muzzle_point_root_model"), VectorJson(SocketRelRoot.GetLocation()));
+				}
+			}
 			const FBox EvaluatedBounds = EvaluatedComponentBoundsInRootSpace(MeshComponent, Context.RootSkeletalComponent);
 			Description->SetObjectField(TEXT("evaluated_actor_bounds_root_model_space"), BodyBoxJson(EvaluatedBounds));
 			if (bIncludeInBodyBounds && EvaluatedBounds.IsValid)
@@ -919,7 +937,7 @@ static bool SpawnAndInspect(const TSharedPtr<FJsonObject>& Spec, FActorAssemblyC
 	if (Context.bOwnsActor) ApplyComponentOverrides(Spec, Context);
 	Context.Actor->UpdateComponentTransforms();
 
-	TInlineComponentArray<USkeletalMeshComponent*> AllSkeletalComponents(Context.Actor);
+	TInlineComponentArray<USkeletalMeshComponent*> AllSkeletalComponents(Context.Actor, true);
 	AllSkeletalComponents.Sort([](const USkeletalMeshComponent& A, const USkeletalMeshComponent& B)
 	{
 		return A.GetName() < B.GetName();
@@ -992,7 +1010,7 @@ static bool SpawnAndInspect(const TSharedPtr<FJsonObject>& Spec, FActorAssemblyC
 		}
 	}
 
-	TInlineComponentArray<UStaticMeshComponent*> AllStaticComponents(Context.Actor);
+	TInlineComponentArray<UStaticMeshComponent*> AllStaticComponents(Context.Actor, true);
 	AllStaticComponents.Sort([](const UStaticMeshComponent& A, const UStaticMeshComponent& B)
 	{
 		return A.GetName() < B.GetName();
@@ -1217,10 +1235,10 @@ static TSharedPtr<FJsonObject> ResolveActorVatSampleRate(
 		return Result;
 	}
 
-	constexpr double DefaultVatSampleRate = 30.0;
+	constexpr double DefaultVatSampleRate = 24.0;
 	ResolvedSpec->SetNumberField(TEXT("vat_sample_rate"), DefaultVatSampleRate);
 	AddIssue(Issues, TEXT("warning"), TEXT("defaulted_vat_sample_rate"),
-		TEXT("vat_sample_rate was omitted; Actor VAT authoring selected the generic 30 Hz default. Projects can override it explicitly."),
+		TEXT("vat_sample_rate was omitted; Actor VAT authoring selected the generic 24 Hz default. Projects can override it explicitly."),
 		TEXT("vat_sample_rate"));
 	Result->SetStringField(TEXT("source"), TEXT("massbattle_mcp_style_default"));
 	Result->SetNumberField(TEXT("sample_rate"), DefaultVatSampleRate);
@@ -2086,6 +2104,25 @@ static bool MaterialHasScalarValue(UMaterialInstanceConstant* Instance, const FN
 	return FMath::IsNearlyEqual(GlobalValue, Expected) || FMath::IsNearlyEqual(LayerValue, Expected);
 }
 
+static bool MaterialHasVectorValue(UMaterialInstanceConstant* Instance, const FName Name, const FVector3f& Expected)
+{
+	if (!Instance)
+	{
+		return false;
+	}
+	auto Matches = [&Expected](const FLinearColor& Actual)
+	{
+		return FMath::IsNearlyEqual(Actual.R, Expected.X, 0.5f)
+			&& FMath::IsNearlyEqual(Actual.G, Expected.Y, 0.5f)
+			&& FMath::IsNearlyEqual(Actual.B, Expected.Z, 0.5f);
+	};
+	const FLinearColor GlobalValue = UMaterialEditingLibrary::GetMaterialInstanceVectorParameterValue(
+		Instance, Name, EMaterialParameterAssociation::GlobalParameter);
+	const FLinearColor LayerValue = UMaterialEditingLibrary::GetMaterialInstanceVectorParameterValue(
+		Instance, Name, EMaterialParameterAssociation::LayerParameter);
+	return Matches(GlobalValue) || Matches(LayerValue);
+}
+
 static TArray<FString> GetSourceMaterialTexturePaths(UMaterialInterface* Material)
 {
 	TSet<FString> Paths;
@@ -2254,14 +2291,24 @@ static TSharedPtr<FJsonObject> BuildVatMaterialAudit(
 					}
 				}
 				const bool bScalarsValid = DataAsset
+					&& DataAsset->NumFrames > 0
 					&& MaterialHasScalarValue(Instance, TEXT("NumFrames"), DataAsset->NumFrames)
 					&& MaterialHasScalarValue(Instance, TEXT("SampleRate"), DataAsset->SampleRate);
-				const bool bMaterialValid = bCriticalSwitchesValid && bTexturesValid && bScalarsValid;
+				bool bBBoxValid = true;
+				if (DataAsset && StaticMesh && StaticMesh == DataAsset->GetStaticMesh())
+				{
+					const FVector3f& ExpectedMinBox = bBoneMode ? DataAsset->BoneMinBBox : DataAsset->VertexMinBBox;
+					const FVector3f& ExpectedSizeBox = bBoneMode ? DataAsset->BoneSizeBBox : DataAsset->VertexSizeBBox;
+					bBBoxValid = MaterialHasVectorValue(Instance, TEXT("MinBBox"), ExpectedMinBox)
+						&& MaterialHasVectorValue(Instance, TEXT("SizeBBox"), ExpectedSizeBox);
+				}
+				const bool bMaterialValid = bCriticalSwitchesValid && bTexturesValid && bScalarsValid && bBBoxValid;
 				Material->SetNumberField(TEXT("critical_static_switch_count"), FoundCriticalSwitches.Num());
 				Material->SetNumberField(TEXT("critical_static_switch_mismatch_count"), StaticSwitchMismatchCount);
 				Material->SetBoolField(TEXT("critical_static_switches_valid"), bCriticalSwitchesValid);
 				Material->SetBoolField(TEXT("vat_textures_valid"), bTexturesValid);
 				Material->SetBoolField(TEXT("vat_scalars_valid"), bScalarsValid);
+				Material->SetBoolField(TEXT("vat_bbox_valid"), bBBoxValid);
 				Material->SetBoolField(TEXT("valid"), bMaterialValid);
 				if (bMaterialValid)
 				{
@@ -3013,12 +3060,1106 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorInspectActorAssembly(const FStrin
 	return MassBattleActorUnitEditorMCP::ToJsonString(MassBattleActorUnitEditorMCP::BuildInspectionResult(Spec, Context));
 }
 
+namespace MassBattleActorUnitEditorMCP
+{
+struct FTextureSourceView
+{
+	TArray64<uint8> MipData;
+	int32 Width = 0;
+	int32 Height = 0;
+	ETextureSourceFormat Format = TSF_Invalid;
+	bool bValid = false;
+
+	bool Load(UTexture2D* Tex)
+	{
+		bValid = false;
+		if (!Tex || !Tex->Source.IsValid())
+		{
+			return false;
+		}
+		Width = Tex->Source.GetSizeX();
+		Height = Tex->Source.GetSizeY();
+		Format = Tex->Source.GetFormat();
+		if (Width <= 0 || Height <= 0)
+		{
+			return false;
+		}
+		if (!Tex->Source.GetMipData(MipData, 0))
+		{
+			return false;
+		}
+		bValid = true;
+		return true;
+	}
+
+	FVector4f Sample(int32 X, int32 Y) const
+	{
+		if (!bValid)
+		{
+			return FVector4f::Zero();
+		}
+		X = FMath::Clamp(X, 0, Width - 1);
+		Y = FMath::Clamp(Y, 0, Height - 1);
+		const int64 PixelIdx = static_cast<int64>(Y) * Width + X;
+		switch (Format)
+		{
+			case TSF_BGRA8:
+			{
+				const int64 Off = PixelIdx * 4;
+				if (Off + 4 > MipData.Num()) return FVector4f::Zero();
+				const uint8* P = MipData.GetData() + Off;
+				return FVector4f(P[2] / 255.0f, P[1] / 255.0f, P[0] / 255.0f, P[3] / 255.0f);
+			}
+			case TSF_RGBA16:
+			{
+				const int64 Off = PixelIdx * 8;
+				if (Off + 8 > MipData.Num()) return FVector4f::Zero();
+				const uint16* P = reinterpret_cast<const uint16*>(MipData.GetData() + Off);
+				return FVector4f(P[0] / 65535.0f, P[1] / 65535.0f, P[2] / 65535.0f, P[3] / 65535.0f);
+			}
+			case TSF_RGBA16F:
+			{
+				const int64 Off = PixelIdx * 8;
+				if (Off + 8 > MipData.Num()) return FVector4f::Zero();
+				const FFloat16* P = reinterpret_cast<const FFloat16*>(MipData.GetData() + Off);
+				return FVector4f(P[0].GetFloat(), P[1].GetFloat(), P[2].GetFloat(), P[3].GetFloat());
+			}
+			case TSF_RGBA32F:
+			{
+				const int64 Off = PixelIdx * 16;
+				if (Off + 16 > MipData.Num()) return FVector4f::Zero();
+				const float* P = reinterpret_cast<const float*>(MipData.GetData() + Off);
+				return FVector4f(P[0], P[1], P[2], P[3]);
+			}
+			case TSF_G8:
+			{
+				if (PixelIdx >= MipData.Num()) return FVector4f::Zero();
+				const float V = MipData[PixelIdx] / 255.0f;
+				return FVector4f(V, V, V, 1.0f);
+			}
+			case TSF_G16:
+			{
+				const int64 Off = PixelIdx * 2;
+				if (Off + 2 > MipData.Num()) return FVector4f::Zero();
+				const uint16* P = reinterpret_cast<const uint16*>(MipData.GetData() + Off);
+				const float V = P[0] / 65535.0f;
+				return FVector4f(V, V, V, 1.0f);
+			}
+			default:
+				return FVector4f::Zero();
+		}
+	}
+
+	FVector4f SampleUV(float U, float V) const
+	{
+		if (!bValid)
+		{
+			return FVector4f::Zero();
+		}
+		const int32 X = FMath::Clamp(FMath::FloorToInt(U * Width), 0, Width - 1);
+		const int32 Y = FMath::Clamp(FMath::FloorToInt(V * Height), 0, Height - 1);
+		return Sample(X, Y);
+	}
+};
+
+static bool IsFinite4(const FVector4f& V)
+{
+	return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z) && FMath::IsFinite(V.W);
+}
+
+static bool IsFinite3(const FVector3f& V)
+{
+	return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
+}
+
+static FVector3f RotateAxisAngleCpu(const FVector3f& V, const FVector3f& Axis, float AngleFraction)
+{
+	const float LenSq = Axis.SizeSquared();
+	if (!FMath::IsFinite(LenSq) || LenSq < 1e-8f)
+	{
+		return V;
+	}
+	const float Radians = AngleFraction * (2.0f * PI);
+	const FVector3f A = Axis / FMath::Sqrt(LenSq);
+	const float C = FMath::Cos(Radians);
+	const float S = FMath::Sin(Radians);
+	return V * C + FVector3f::CrossProduct(A, V) * S + A * FVector3f::DotProduct(A, V) * (1.0f - C);
+}
+
+static bool ReadEffectiveSwitch(UMaterialInstanceConstant* MI, const FName Name)
+{
+	if (!MI) return false;
+	const bool bG = UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(MI, Name, EMaterialParameterAssociation::GlobalParameter);
+	const bool bL = UMaterialEditingLibrary::GetMaterialInstanceStaticSwitchParameterValue(MI, Name, EMaterialParameterAssociation::LayerParameter);
+	return bG || bL;
+}
+
+static float ReadEffectiveScalar(UMaterialInstanceConstant* MI, const FName Name, float Fallback = 0.0f)
+{
+	if (!MI) return Fallback;
+	float ValL = 0.0f;
+	if (MI->GetScalarParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::LayerParameter, 0), ValL) && FMath::Abs(ValL) > 1e-8f)
+	{
+		return ValL;
+	}
+	float ValG = 0.0f;
+	if (MI->GetScalarParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::GlobalParameter), ValG) && FMath::Abs(ValG) > 1e-8f)
+	{
+		return ValG;
+	}
+	return (MI->GetScalarParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::LayerParameter, 0), ValL))
+		? ValL
+		: (MI->GetScalarParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::GlobalParameter), ValG) ? ValG : Fallback);
+}
+
+static FVector3f ReadEffectiveVector(UMaterialInstanceConstant* MI, const FName Name, bool& bFound)
+{
+	bFound = false;
+	if (!MI) return FVector3f::ZeroVector;
+	FLinearColor ValL = FLinearColor::Black;
+	const bool bHasL = MI->GetVectorParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::LayerParameter, 0), ValL);
+	if (bHasL && (FMath::Abs(ValL.R) > 1e-8f || FMath::Abs(ValL.G) > 1e-8f || FMath::Abs(ValL.B) > 1e-8f))
+	{
+		bFound = true;
+		return FVector3f(ValL.R, ValL.G, ValL.B);
+	}
+	FLinearColor ValG = FLinearColor::Black;
+	const bool bHasG = MI->GetVectorParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::GlobalParameter), ValG);
+	if (bHasG && (FMath::Abs(ValG.R) > 1e-8f || FMath::Abs(ValG.G) > 1e-8f || FMath::Abs(ValG.B) > 1e-8f))
+	{
+		bFound = true;
+		return FVector3f(ValG.R, ValG.G, ValG.B);
+	}
+	if (bHasL) { bFound = true; return FVector3f(ValL.R, ValL.G, ValL.B); }
+	if (bHasG) { bFound = true; return FVector3f(ValG.R, ValG.G, ValG.B); }
+	return FVector3f::ZeroVector;
+}
+
+static UTexture2D* ReadEffectiveTexture(UMaterialInstanceConstant* MI, const FName Name)
+{
+	if (!MI) return nullptr;
+	UTexture* Tex = nullptr;
+	if (MI->GetTextureParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::LayerParameter, 0), Tex))
+	{
+		if (UTexture2D* T2D = Cast<UTexture2D>(Tex))
+		{
+			if (!T2D->GetPathName().Contains(TEXT("DefaultTexture")) && !T2D->GetPathName().Contains(TEXT("Tex_PlaceHolder")))
+			{
+				return T2D;
+			}
+		}
+	}
+	Tex = nullptr;
+	if (MI->GetTextureParameterValue(FMaterialParameterInfo(Name, EMaterialParameterAssociation::GlobalParameter), Tex))
+	{
+		if (UTexture2D* T2D = Cast<UTexture2D>(Tex))
+		{
+			if (!T2D->GetPathName().Contains(TEXT("DefaultTexture")) && !T2D->GetPathName().Contains(TEXT("Tex_PlaceHolder")))
+			{
+				return T2D;
+			}
+		}
+	}
+	return nullptr;
+}
+
+static FString ResolveAnimLabelForFrame(const UMassBattleATTDataAsset* Att, int32 Frame)
+{
+	if (!Att) return FString::Printf(TEXT("frame_%d"), Frame);
+	for (int32 i = 0; i < Att->Animations.Num(); ++i)
+	{
+		if (Frame >= Att->Animations[i].StartFrame && Frame <= Att->Animations[i].EndFrame)
+		{
+			FString SeqName = Att->AnimSequences.IsValidIndex(i) && Att->AnimSequences[i].AnimSequence
+				? Att->AnimSequences[i].AnimSequence->GetName()
+				: FString::Printf(TEXT("Anim%d"), i);
+			return FString::Printf(TEXT("%s[%d..%d]@%d"), *SeqName, Att->Animations[i].StartFrame, Att->Animations[i].EndFrame, Frame);
+		}
+	}
+	return FString::Printf(TEXT("unmapped_frame_%d"), Frame);
+}
+
+struct FAuditStats
+{
+	int32 UnitsWithBoneCS = 0;
+	int32 UnitsWithRenderData = 0;
+	int32 UnitsMissingRenderData = 0;
+	int32 SimulatedBoneSections = 0;
+	int32 SimulatedVertSections = 0;
+	int32 SkippedNonVatSections = 0;
+	int32 SkippedNoTexSections = 0;
+};
+
+static TSharedPtr<FJsonObject> AuditUnitRuntimeVatSkinning(
+	UMassBattleAgentConfigDataAsset* Unit,
+	const TMap<FString, UMassBattleATTDataAsset*>& AttByTex,
+	const TMap<FString, UMassBattleATTDataAsset*>& AttByMesh,
+	TMap<FString, FTextureSourceView>& TexCache,
+	FAuditStats& Stats)
+{
+	if (!Unit) return nullptr;
+	UClass* RendererClass = Unit->Visualize.RendererClass.LoadSynchronous();
+	if (!RendererClass) return nullptr;
+	const AMassBattleAgentRenderer* RCDO = RendererClass->GetDefaultObject<AMassBattleAgentRenderer>();
+	if (!RCDO) return nullptr;
+	UStaticMesh* AgentMesh = RCDO->AgentMesh.Get();
+	if (!AgentMesh) return nullptr;
+
+	TArray<TSharedPtr<FJsonValue>> Issues;
+	const FString UnitName = Unit->GetName();
+	const FString RendererName = RendererClass->GetName();
+	const bool bIsBakedRenderer = RendererName.Contains(TEXT("_BakedScaleRenderer"));
+	const UMassBattleATTDataAsset* BoneAtt = RCDO->BoneAnimDataAsset.Get();
+	if (BoneAtt)
+	{
+		++Stats.UnitsWithBoneCS;
+	}
+
+	auto GetTexView = [&TexCache](UTexture2D* Tex) -> const FTextureSourceView*
+	{
+		if (!Tex) return nullptr;
+		const FString Key = Tex->GetPathName();
+		if (const FTextureSourceView* Found = TexCache.Find(Key))
+		{
+			return Found->bValid ? Found : nullptr;
+		}
+		FTextureSourceView& Added = TexCache.Add(Key);
+		Added.Load(Tex);
+		return Added.bValid ? &Added : nullptr;
+	};
+
+	const UMassBattleATTDataAsset* ResolvedUnitAtt = BoneAtt;
+	if (!ResolvedUnitAtt)
+	{
+		if (UMassBattleATTDataAsset* const* F = AttByMesh.Find(AgentMesh->GetPathName()))
+		{
+			ResolvedUnitAtt = *F;
+		}
+	}
+	bool bCheckedUnitAnimFrames = false;
+	bool bCheckedUnitAnimTexHeight = false;
+	auto CheckUnitAnimData = [&](const UMassBattleATTDataAsset* RefAtt, int32 RefNumFrames, const FTextureSourceView* RefPosView, int32 RefRPF, int32 FrameOffset)
+	{
+		const bool bCheckFrames = !bCheckedUnitAnimFrames && RefNumFrames > 0;
+		const bool bCheckTexH = !bCheckedUnitAnimTexHeight && RefPosView != nullptr && RefRPF > 0;
+		if (!bCheckFrames && !bCheckTexH) return;
+		if (bCheckFrames) bCheckedUnitAnimFrames = true;
+		if (bCheckTexH) bCheckedUnitAnimTexHeight = true;
+
+		const int32 TexMaxFrames = bCheckTexH ? FMath::Max(0, (RefPosView->Height / RefRPF) - FrameOffset) : MAX_int32;
+		const FAnimsData& AnimsData = Unit->AnimShared.AnimData;
+		const TPair<const TCHAR*, const FAnimData*> Buckets[] = {
+			{ TEXT("IdleAnimData"), &AnimsData.IdleAnimData },
+			{ TEXT("MoveAnimData"), &AnimsData.MoveAnimData },
+			{ TEXT("FallAnimData"), &AnimsData.FallAnimData },
+			{ TEXT("AppearAnimData"), &AnimsData.AppearAnimData },
+			{ TEXT("AttackAnimData"), &AnimsData.AttackAnimData },
+			{ TEXT("HitAnimData"), &AnimsData.HitAnimData },
+			{ TEXT("DeathAnimData"), &AnimsData.DeathAnimData },
+			{ TEXT("OtherAnimData"), &AnimsData.OtherAnimData }
+		};
+		for (const auto& BucketPair : Buckets)
+		{
+			for (int32 Slot = 0; Slot < AnimationHelpers::SlotsPerBucket; ++Slot)
+			{
+				const FVector4f Vec = AnimationHelpers::GetDataFromIndex(*BucketPair.Value, Slot);
+				if (Vec.X < 0.0f || (Vec.X == 0.0f && Vec.Y == 0.0f && Vec.Z == 0.0f && Vec.W == 0.0f))
+				{
+					continue;
+				}
+				const int32 StartF = FMath::RoundToInt(Vec.Z);
+				const int32 EndF = FMath::RoundToInt(Vec.W);
+				const bool bFrameOob = (Vec.W < Vec.Z || StartF < 0 || (bCheckFrames && EndF >= RefNumFrames));
+				const bool bTexOob = (bCheckTexH && EndF >= TexMaxFrames);
+				if (bFrameOob || bTexOob)
+				{
+					AddIssue(Issues, TEXT("error"), TEXT("unit_animdata_oob"),
+						FString::Printf(TEXT("%s.Anim%d range [%d, %d] invalid vs NumFrames=%d TexMaxFrames=%d (ATT=%s)"),
+							BucketPair.Key, Slot, StartF, EndF, RefNumFrames, TexMaxFrames,
+							RefAtt ? *RefAtt->GetName() : TEXT("mat")),
+						TEXT("unit_asset"));
+				}
+			}
+		}
+	};
+
+	// --- Check A: Niagara MeshRenderer OverrideMaterials & LOD section counts ---
+	if (UNiagaraSystem* NS = RCDO->NiagaraSystemAsset.Get())
+	{
+		TSet<FName> PushedUserParams;
+		if (BoneAtt)
+		{
+			const FName VarBase = RCDO->BoneMaterialVariableName;
+			PushedUserParams.Add(FName(*FString::Printf(TEXT("User.%s"), *VarBase.ToString())));
+			for (const FMassBattleBoneRendererMaterials& Entry : RCDO->BoneRendererMaterials)
+			{
+				if (Entry.bStaticMaterials || Entry.BoneStreamIndex != 0)
+				{
+					continue;
+				}
+				for (int32 SecIdx = 0; SecIdx < Entry.SectionMaterials.Num(); ++SecIdx)
+				{
+					if (!Entry.SectionMaterials[SecIdx]) continue;
+					const FName Param = Entry.SectionParams.IsValidIndex(SecIdx)
+						? Entry.SectionParams[SecIdx]
+						: FMassBattleBoneParamName::Make(VarBase, Entry.PartIndex, Entry.VersionIndex, SecIdx);
+					const FString ParamStr = Param.ToString();
+					PushedUserParams.Add(ParamStr.StartsWith(TEXT("User.")) ? Param : FName(*FString::Printf(TEXT("User.%s"), *ParamStr)));
+				}
+			}
+		}
+
+		const FBoxSphereBounds AgentBounds = AgentMesh->GetBounds();
+		const float AgentRadius = FMath::Max(1.0f, static_cast<float>(AgentBounds.SphereRadius));
+
+		for (const FNiagaraEmitterHandle& Handle : NS->GetEmitterHandles())
+		{
+			if (!Handle.GetIsEnabled()) continue;
+			const FVersionedNiagaraEmitterData* Data = Handle.GetEmitterData();
+			if (!Data) continue;
+			for (UNiagaraRendererProperties* RendererProp : Data->GetRenderers())
+			{
+				if (!RendererProp || !RendererProp->GetIsEnabled()) continue;
+				const UNiagaraMeshRendererProperties* MeshRenderer = Cast<UNiagaraMeshRendererProperties>(RendererProp);
+				if (!MeshRenderer) continue;
+
+				int32 NonNullMeshes = 0;
+				TArray<FString> MeshNames;
+				for (const FNiagaraMeshRendererMeshProperties& MProp : MeshRenderer->Meshes)
+				{
+					if (MProp.Mesh)
+					{
+						++NonNullMeshes;
+					}
+					MeshNames.Add(MProp.Mesh ? MProp.Mesh->GetName() : TEXT("null"));
+				}
+				if (NonNullMeshes > 1)
+				{
+					AddIssue(Issues, TEXT("warning"), TEXT("niagara_multiple_meshes"),
+						FString::Printf(TEXT("Emitter %s has %d non-null Meshes: [%s]"),
+							*Handle.GetName().ToString(), NonNullMeshes, *FString::Join(MeshNames, TEXT(", "))),
+						TEXT("niagara"));
+				}
+
+				for (int32 MeshIdx = 0; MeshIdx < MeshRenderer->Meshes.Num(); ++MeshIdx)
+				{
+					const FName MeshBoundParam = MeshRenderer->Meshes[MeshIdx].MeshParameterBinding.ResolvedParameter.GetName();
+					UStaticMesh* NMesh = MeshRenderer->Meshes[MeshIdx].Mesh;
+					if (MeshBoundParam.IsNone() && NMesh && NMesh != AgentMesh)
+					{
+						const float NRadius = FMath::Max(1.0f, static_cast<float>(NMesh->GetBounds().SphereRadius));
+						if (FMath::Abs(NRadius - AgentRadius) / AgentRadius > 0.2f)
+						{
+							AddIssue(Issues, TEXT("error"), TEXT("niagara_mesh_mismatch"),
+								FString::Printf(TEXT("Emitter %s Mesh[%d]=%s (R=%.1f) unbound & differs from AgentMesh=%s (R=%.1f)"),
+									*Handle.GetName().ToString(), MeshIdx, *NMesh->GetName(), NRadius, *AgentMesh->GetName(), AgentRadius),
+								TEXT("niagara"));
+						}
+					}
+				}
+
+				if (MeshRenderer->bOverrideMaterials)
+				{
+					const TArray<FStaticMaterial>& MeshStaticMats = AgentMesh->GetStaticMaterials();
+					for (int32 OvrIdx = 0; OvrIdx < MeshRenderer->OverrideMaterials.Num(); ++OvrIdx)
+					{
+						const FNiagaraMeshMaterialOverride& Ovr = MeshRenderer->OverrideMaterials[OvrIdx];
+						const FName BoundParam = Ovr.UserParamBinding.Parameter.GetName();
+						const bool bHasBinding = !BoundParam.IsNone();
+						UMaterialInterface* ExpMat = Ovr.ExplicitMat;
+						const FString ExpBase = (ExpMat && ExpMat->GetBaseMaterial()) ? ExpMat->GetBaseMaterial()->GetPathName() : FString();
+
+						if (BoneAtt)
+						{
+							if (bHasBinding && !PushedUserParams.Contains(BoundParam))
+							{
+								AddIssue(Issues, TEXT("error"), TEXT("niagara_unpushed_bone_override"),
+									FString::Printf(TEXT("Emitter %s OverrideMaterials[%d] binds %s which is NOT pushed by BoneRendererMaterials (explicit=%s)"),
+										*Handle.GetName().ToString(), OvrIdx, *BoundParam.ToString(), ExpMat ? *ExpMat->GetName() : TEXT("null")),
+									TEXT("niagara"));
+							}
+							else if (!bHasBinding && ExpBase.Contains(TEXT("M_VATMaster_CS")))
+							{
+								AddIssue(Issues, TEXT("error"), TEXT("niagara_cs_override_no_binding"),
+									FString::Printf(TEXT("Emitter %s OverrideMaterials[%d] uses M_VATMaster_CS (%s) with NO UserParamBinding"),
+										*Handle.GetName().ToString(), OvrIdx, ExpMat ? *ExpMat->GetName() : TEXT("null")),
+									TEXT("niagara"));
+							}
+						}
+						else if (!bHasBinding && ExpMat && MeshStaticMats.IsValidIndex(OvrIdx))
+						{
+							UMaterialInterface* SlotMat = MeshStaticMats[OvrIdx].MaterialInterface;
+							if (SlotMat && ExpMat != SlotMat)
+							{
+								AddIssue(Issues, TEXT("warning"), TEXT("niagara_explicit_mat_differs"),
+									FString::Printf(TEXT("Emitter %s OverrideMaterials[%d] ExplicitMat=%s differs from AgentMesh slot=%s"),
+										*Handle.GetName().ToString(), OvrIdx, *ExpMat->GetName(), *SlotMat->GetName()),
+									TEXT("niagara"));
+							}
+						}
+						if (!bHasBinding && bIsBakedRenderer && ExpMat && !ExpMat->GetName().Contains(TEXT("_BakedScaleMaterial")))
+						{
+							if (UMaterialInstanceConstant* ExpMIC = Cast<UMaterialInstanceConstant>(ExpMat))
+							{
+								if (ReadEffectiveSwitch(ExpMIC, TEXT("UseVAT")))
+								{
+									AddIssue(Issues, TEXT("error"), TEXT("niagara_unscaled_explicit_mat"),
+										FString::Printf(TEXT("Emitter %s OverrideMaterials[%d] ExplicitMat=%s is unbaked VAT material on BakedScaleRenderer"),
+											*Handle.GetName().ToString(), OvrIdx, *ExpMat->GetName()),
+										TEXT("niagara"));
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (BoneAtt && AgentMesh->GetNumLODs() > 1 && RCDO->BoneRendererMaterials.Num() > 0)
+		{
+			const int32 StaticMatCount = AgentMesh->GetStaticMaterials().Num();
+			int32 PushedSections = 0;
+			for (const FMassBattleBoneRendererMaterials& Entry : RCDO->BoneRendererMaterials)
+			{
+				if (!Entry.bStaticMaterials && Entry.BoneStreamIndex == 0)
+				{
+					PushedSections += Entry.SectionMaterials.Num();
+				}
+			}
+			if (PushedSections < StaticMatCount)
+			{
+				AddIssue(Issues, TEXT("error"), TEXT("cs_lod_section_count_mismatch"),
+					FString::Printf(TEXT("AgentMesh has %d LODs / %d StaticMaterials, but BoneRendererMaterials only covers %d sections"),
+						AgentMesh->GetNumLODs(), StaticMatCount, PushedSections),
+					TEXT("niagara"));
+			}
+		}
+	}
+
+	// --- Checks B & C: Raw Texture Pixels + CPU GPU-Skinning across EVERY LOD & EVERY Frame ---
+	if (ResolvedUnitAtt)
+	{
+		CheckUnitAnimData(ResolvedUnitAtt, ResolvedUnitAtt->NumFrames, nullptr, 0, 0);
+	}
+
+	const FStaticMeshRenderData* RenderData = AgentMesh->GetRenderData();
+	const bool bHasRenderData = (RenderData != nullptr && RenderData->LODResources.Num() > 0);
+	if (bHasRenderData)
+	{
+		++Stats.UnitsWithRenderData;
+	}
+	else
+	{
+		++Stats.UnitsMissingRenderData;
+		AddIssue(Issues, TEXT("error"), TEXT("missing_render_data"),
+			FString::Printf(TEXT("AgentMesh %s has no CPU RenderData/LODResources"), *AgentMesh->GetName()),
+			TEXT("static_mesh"));
+	}
+
+	const FBoxSphereBounds MeshBounds = AgentMesh->GetBounds();
+	const float MeshRadius = FMath::Max(1.0f, static_cast<float>(MeshBounds.SphereRadius));
+	const float ExplodeThreshold = FMath::Max(MeshRadius * 5.0f, 350.0f);
+
+	TMap<int32, UMaterialInstanceConstant*> PushedSectionMICs;
+	if (BoneAtt)
+	{
+		for (const FMassBattleBoneRendererMaterials& BEntry : RCDO->BoneRendererMaterials)
+		{
+			if (BEntry.bStaticMaterials || BEntry.BoneStreamIndex != 0) continue;
+			for (int32 SecIdx = 0; SecIdx < BEntry.SectionMaterials.Num(); ++SecIdx)
+			{
+				if (UMaterialInstanceConstant* BMI = Cast<UMaterialInstanceConstant>(BEntry.SectionMaterials[SecIdx]))
+				{
+					PushedSectionMICs.Add(SecIdx, BMI);
+				}
+			}
+		}
+	}
+
+	TSet<FString> CheckedTextures;
+	const TArray<FStaticMaterial>& StaticMats = AgentMesh->GetStaticMaterials();
+
+	if (bHasRenderData)
+	{
+		for (int32 LodIdx = 0; LodIdx < RenderData->LODResources.Num(); ++LodIdx)
+		{
+			const FStaticMeshLODResources& LOD = RenderData->LODResources[LodIdx];
+			const int32 NumVerts = LOD.VertexBuffers.PositionVertexBuffer.GetNumVertices();
+			const int32 NumUVs = LOD.VertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords();
+			if (NumVerts <= 0) continue;
+
+			TSet<int32> SeenMatIndices;
+			for (const FStaticMeshSection& Sec : LOD.Sections)
+			{
+				if (SeenMatIndices.Contains(Sec.MaterialIndex)) continue;
+				SeenMatIndices.Add(Sec.MaterialIndex);
+
+				UMaterialInstanceConstant* PushedMI = PushedSectionMICs.FindRef(Sec.MaterialIndex);
+				UMaterialInterface* MatIface = StaticMats.IsValidIndex(Sec.MaterialIndex) ? StaticMats[Sec.MaterialIndex].MaterialInterface : nullptr;
+				UMaterialInstanceConstant* MI = PushedMI ? PushedMI : Cast<UMaterialInstanceConstant>(MatIface);
+				if (!MI)
+				{
+					++Stats.SkippedNonVatSections;
+					continue;
+				}
+
+				const FString BaseName = MI->GetBaseMaterial() ? MI->GetBaseMaterial()->GetName() : FString();
+				const bool bUseVAT = ReadEffectiveSwitch(MI, TEXT("UseVAT"));
+				const bool bBoneModeSwitch = ReadEffectiveSwitch(MI, MassBattleATTParamNames::BoneMode);
+				const bool bVertModeSwitch = ReadEffectiveSwitch(MI, MassBattleATTParamNames::VertMode);
+				const bool bIsCSMat = BaseName.Contains(TEXT("M_VATMaster_CS")) || (BoneAtt != nullptr);
+				const bool bArticulatedOrTurret = BaseName.Contains(TEXT("M_TankLine_ArticulatedSurface")) || BaseName.Contains(TEXT("M_MBST_VATSingleTurret"));
+
+				UTexture2D* BonePosTex = ReadEffectiveTexture(MI, MassBattleATTParamNames::BonePositionTexture);
+				UTexture2D* BoneRotTex = ReadEffectiveTexture(MI, MassBattleATTParamNames::BoneRotationTexture);
+				UTexture2D* BoneWTex = ReadEffectiveTexture(MI, MassBattleATTParamNames::BoneWeightsTexture);
+				UTexture2D* VertPosTex = ReadEffectiveTexture(MI, MassBattleATTParamNames::VertexPositionTexture);
+				if (!VertPosTex) VertPosTex = ReadEffectiveTexture(MI, TEXT("VertexPositionTexture"));
+
+				const bool bHasAnyVatTex = (BonePosTex != nullptr) || (VertPosTex != nullptr) || (BoneAtt != nullptr);
+				if (bArticulatedOrTurret && !BonePosTex && !VertPosTex)
+				{
+					if (bUseVAT)
+					{
+						bool bTmpHasSize = false;
+						const FVector3f TmpSize = ReadEffectiveVector(MI, MassBattleATTParamNames::SizeBBox, bTmpHasSize);
+						AddIssue(Issues, TEXT("error"), TEXT("static_usevat_enabled_no_tex"),
+							FString::Printf(TEXT("LOD%d sec%d (%s, base=%s) has UseVAT=true with no VAT position texture (SizeBBox=(%.3f,%.3f,%.3f))"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), *BaseName, TmpSize.X, TmpSize.Y, TmpSize.Z),
+							TEXT("material"));
+					}
+					++Stats.SkippedNoTexSections;
+					continue;
+				}
+				if (!bUseVAT && !bIsCSMat)
+				{
+					++Stats.SkippedNonVatSections;
+					continue;
+				}
+				if (!bHasAnyVatTex)
+				{
+					if (bUseVAT)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("static_usevat_enabled_no_tex"),
+							FString::Printf(TEXT("LOD%d sec%d (%s, base=%s) has UseVAT=true with no VAT position texture"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), *BaseName),
+							TEXT("material"));
+					}
+					++Stats.SkippedNoTexSections;
+					continue;
+				}
+
+				const bool bBoneMode = bBoneModeSwitch || bIsCSMat;
+
+				const UMassBattleATTDataAsset* Att = BoneAtt;
+				if (!Att && BonePosTex)
+				{
+					if (UMassBattleATTDataAsset* const* F = AttByTex.Find(BonePosTex->GetPathName())) Att = *F;
+				}
+				if (!Att && VertPosTex)
+				{
+					if (UMassBattleATTDataAsset* const* F = AttByTex.Find(VertPosTex->GetPathName())) Att = *F;
+				}
+				if (!Att)
+				{
+					Att = ResolvedUnitAtt;
+				}
+
+				bool bHasMin = false, bHasSize = false;
+				const FVector3f MinBBox = ReadEffectiveVector(MI, MassBattleATTParamNames::MinBBox, bHasMin);
+				const FVector3f SizeBBox = ReadEffectiveVector(MI, MassBattleATTParamNames::SizeBBox, bHasSize);
+
+				if (bUseVAT && !bIsCSMat && (!bHasSize || SizeBBox.GetAbsMax() < 1e-5f))
+				{
+					AddIssue(Issues, TEXT("error"), TEXT("usevat_zero_sizebbox"),
+						FString::Printf(TEXT("LOD%d sec%d (%s) has UseVAT=true with zero/missing SizeBBox"),
+							LodIdx, Sec.MaterialIndex, *MI->GetName()),
+						TEXT("material"));
+				}
+
+				if (bIsBakedRenderer && bHasSize && SizeBBox.GetAbsMax() > MeshRadius * 12.0f)
+				{
+					AddIssue(Issues, TEXT("warning"), TEXT("baked_sizebbox_oversized"),
+						FString::Printf(TEXT("LOD%d sec%d (%s) has SizeBBox max=%.1f vs MeshRadius=%.1f on BakedScaleRenderer"),
+							LodIdx, Sec.MaterialIndex, *MI->GetName(), SizeBBox.GetAbsMax(), MeshRadius),
+						TEXT("material"));
+				}
+
+				int32 UVChan = 1;
+				if (ReadEffectiveSwitch(MI, MassBattleATTParamNames::UseUV0)) UVChan = 0;
+				else if (ReadEffectiveSwitch(MI, MassBattleATTParamNames::UseUV1)) UVChan = 1;
+				else if (ReadEffectiveSwitch(MI, MassBattleATTParamNames::UseUV2)) UVChan = 2;
+				else if (ReadEffectiveSwitch(MI, MassBattleATTParamNames::UseUV3)) UVChan = 3;
+				else if (Att) UVChan = Att->UVChannel;
+
+				if (UVChan >= NumUVs)
+				{
+					AddIssue(Issues, TEXT("error"), TEXT("lod_missing_uv_channel"),
+						FString::Printf(TEXT("LOD%d (%s) needs UV%d but mesh only has %d UV channels"),
+							LodIdx, *MI->GetName(), UVChan, NumUVs),
+						TEXT("static_mesh"));
+					continue;
+				}
+
+				const int32 NumFrames = Att ? Att->NumFrames : FMath::RoundToInt(ReadEffectiveScalar(MI, TEXT("NumFrames"), 1.0f));
+				if (NumFrames <= 0)
+				{
+					++Stats.SkippedNoTexSections;
+					continue;
+				}
+
+				if (bBoneMode)
+				{
+					if (!BonePosTex && Att) BonePosTex = Att->BonePositionTexture.LoadSynchronous();
+					if (!BoneRotTex && Att) BoneRotTex = Att->BoneRotationTexture.LoadSynchronous();
+					if (!BoneWTex && Att) BoneWTex = Att->BoneWeightTexture.LoadSynchronous();
+
+					const FTextureSourceView* PosView = GetTexView(BonePosTex);
+					const FTextureSourceView* RotView = GetTexView(BoneRotTex);
+					const FTextureSourceView* WView = GetTexView(BoneWTex);
+					if (!PosView || !RotView || !WView)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("bone_tex_unreadable"),
+							FString::Printf(TEXT("LOD%d (%s) missing readable BonePos/Rot/Weights textures"), LodIdx, *MI->GetName()),
+							TEXT("textures"));
+						continue;
+					}
+
+					const int32 MatNumBones = FMath::RoundToInt(ReadEffectiveScalar(MI, MassBattleATTParamNames::NumBones, 0.0f));
+					const int32 MatBoneRPF = FMath::RoundToInt(ReadEffectiveScalar(MI, MassBattleATTParamNames::RowsPerFrame, 0.0f));
+					if (Att)
+					{
+						if (Att->NumBones > 1 && MatNumBones != Att->NumBones)
+						{
+							AddIssue(Issues, TEXT("error"), TEXT("mi_att_numbones_mismatch"),
+								FString::Printf(TEXT("LOD%d sec%d (%s) MI NumBones=%d != ATT %s NumBones=%d"),
+									LodIdx, Sec.MaterialIndex, *MI->GetName(), MatNumBones, *Att->GetName(), Att->NumBones),
+								TEXT("material"));
+						}
+						if (Att->BoneRowsPerFrame > 0 && MatBoneRPF > 0 && MatBoneRPF != Att->BoneRowsPerFrame)
+						{
+							AddIssue(Issues, TEXT("error"), TEXT("mi_att_rpf_mismatch"),
+								FString::Printf(TEXT("LOD%d sec%d (%s) MI RowsPerFrame=%d != ATT %s BoneRowsPerFrame=%d"),
+									LodIdx, Sec.MaterialIndex, *MI->GetName(), MatBoneRPF, *Att->GetName(), Att->BoneRowsPerFrame),
+								TEXT("material"));
+						}
+					}
+					const int32 NumBones = FMath::Max(1, MatNumBones > 0 ? MatNumBones : (Att ? Att->NumBones : 1));
+					const int32 BoneRPF = FMath::Max(1, MatBoneRPF > 0 ? MatBoneRPF : (Att ? Att->BoneRowsPerFrame : 1));
+					const int32 WeightRPF = FMath::Max(1, FMath::RoundToInt(ReadEffectiveScalar(MI, MassBattleATTParamNames::BoneWeightRowsPerFrame, Att ? static_cast<float>(Att->BoneWeightRowsPerFrame) : 1.0f)));
+					const int32 NumInf = ReadEffectiveSwitch(MI, MassBattleATTParamNames::UseFourInfluences) ? 4
+						: (ReadEffectiveSwitch(MI, MassBattleATTParamNames::UseTwoInfluences) ? 2 : 1);
+
+					CheckUnitAnimData(Att, NumFrames, PosView, BoneRPF, 1);
+					++Stats.SimulatedBoneSections;
+
+					if (BonePosTex && !CheckedTextures.Contains(BonePosTex->GetPathName()))
+					{
+						CheckedTextures.Add(BonePosTex->GetPathName());
+						int32 NanCnt = 0, OorCnt = 0;
+						for (int32 y = 0; y < PosView->Height; ++y)
+						{
+							for (int32 x = 0; x < PosView->Width; ++x)
+							{
+								const FVector4f P = PosView->Sample(x, y);
+								if (!IsFinite4(P)) { ++NanCnt; }
+								else if (P.X < -0.05f || P.X > 1.05f || P.Y < -0.05f || P.Y > 1.05f || P.Z < -0.05f || P.Z > 1.05f) { ++OorCnt; }
+							}
+						}
+						if (NanCnt > 0) AddIssue(Issues, TEXT("error"), TEXT("tex_nan_inf"), FString::Printf(TEXT("BonePos %s has %d NaN/Inf pixels"), *BonePosTex->GetName(), NanCnt), TEXT("textures"));
+						if (OorCnt > 0) AddIssue(Issues, TEXT("error"), TEXT("pos_tex_out_of_range"), FString::Printf(TEXT("BonePos %s has %d out-of-range RGB pixels"), *BonePosTex->GetName(), OorCnt), TEXT("textures"));
+					}
+					if (BoneRotTex && !CheckedTextures.Contains(BoneRotTex->GetPathName()))
+					{
+						CheckedTextures.Add(BoneRotTex->GetPathName());
+						int32 NanCnt = 0, ZeroAxisAny = 0, ZeroAxisNonZeroAngle = 0;
+						for (int32 y = 0; y < RotView->Height; ++y)
+						{
+							for (int32 x = 0; x < RotView->Width; ++x)
+							{
+								const FVector4f R = RotView->Sample(x, y);
+								if (!IsFinite4(R)) { ++NanCnt; continue; }
+								const FVector3f Ax(R.X * 2.0f - 1.0f, R.Y * 2.0f - 1.0f, R.Z * 2.0f - 1.0f);
+								if (Ax.SizeSquared() < 1e-6f)
+								{
+									++ZeroAxisAny;
+									if (R.W > 0.002f)
+									{
+										++ZeroAxisNonZeroAngle;
+									}
+								}
+							}
+						}
+						if (NanCnt > 0) AddIssue(Issues, TEXT("error"), TEXT("tex_nan_inf"), FString::Printf(TEXT("BoneRot %s has %d NaN/Inf pixels"), *BoneRotTex->GetName(), NanCnt), TEXT("textures"));
+						if (ZeroAxisNonZeroAngle > 0) AddIssue(Issues, TEXT("error"), TEXT("rot_zero_axis_nonzero_angle"), FString::Printf(TEXT("BoneRot %s has %d zero-axis pixels with non-zero angle"), *BoneRotTex->GetName(), ZeroAxisNonZeroAngle), TEXT("textures"));
+						if (ZeroAxisAny > ZeroAxisNonZeroAngle)
+						{
+							AddIssue(Issues, TEXT("warning"), TEXT("rot_zero_axis_nan_risk"),
+								FString::Printf(TEXT("BoneRot %s has %d zero-axis pixels with ~0 angle (unguarded HLSL normalize risk)"), *BoneRotTex->GetName(), ZeroAxisAny - ZeroAxisNonZeroAngle),
+								TEXT("textures"));
+						}
+					}
+
+					TArray<FVector3f> RefPos;
+					RefPos.SetNumUninitialized(NumBones);
+					for (int32 b = 0; b < NumBones; ++b)
+					{
+						const int32 Tx = b % PosView->Width;
+						const int32 Ty = b / PosView->Width;
+						const FVector4f Enc = PosView->Sample(Tx, Ty);
+						RefPos[b] = FVector3f(Enc.X * SizeBBox.X + MinBBox.X, Enc.Y * SizeBBox.Y + MinBBox.Y, Enc.Z * SizeBBox.Z + MinBBox.Z);
+					}
+
+					bool bAllAlphaOne = true;
+					for (int32 b = 0; b < NumBones; ++b)
+					{
+						const FVector4f Enc = PosView->Sample(b % PosView->Width, b / PosView->Width);
+						if (FMath::Abs(Enc.W - 1.0f) > 0.02f) { bAllAlphaOne = false; break; }
+					}
+
+					const int32 SecStart = Sec.MinVertexIndex;
+					const int32 SecEnd = FMath::Min<int32>(Sec.MaxVertexIndex + 1, NumVerts);
+					const int32 SecVertCount = FMath::Max(0, SecEnd - SecStart);
+					const int32 Stride = 1;
+
+					struct FVertSample { FVector3f Pos; int32 Bones[4]; float Weights[4]; int32 ActiveInf; };
+					TArray<FVertSample> Samples;
+					Samples.Reserve(SecVertCount);
+					int32 OobBoneCount = 0, ZeroWeightCount = 0;
+					const float WeightRowVStep = static_cast<float>(WeightRPF) / static_cast<float>(WView->Height);
+
+					for (int32 v = SecStart; v < SecEnd; v += Stride)
+					{
+						const FVector3f VPos = LOD.VertexBuffers.PositionVertexBuffer.VertexPosition(v);
+						const FVector2f UV = LOD.VertexBuffers.StaticMeshVertexBuffer.GetVertexUV(v, UVChan);
+						const FVector4f IdxF4 = WView->SampleUV(UV.X, UV.Y);
+						const FVector4f WgtF4 = WView->SampleUV(UV.X, UV.Y + WeightRowVStep);
+
+						FVertSample S;
+						S.Pos = VPos;
+						S.ActiveInf = 0;
+						float WSum = 0.0f;
+						const float IdxArr[4] = { IdxF4.X, IdxF4.Y, IdxF4.Z, IdxF4.W };
+						const float WgtArr[4] = { WgtF4.X, WgtF4.Y, WgtF4.Z, WgtF4.W };
+						for (int32 k = 0; k < NumInf; ++k)
+						{
+							if (WgtArr[k] <= 1e-4f) continue;
+							const int32 Bi = FMath::RoundToInt(IdxArr[k] * NumBones);
+							if (Bi < 0 || Bi >= NumBones)
+							{
+								++OobBoneCount;
+								continue;
+							}
+							S.Bones[S.ActiveInf] = Bi;
+							S.Weights[S.ActiveInf] = WgtArr[k];
+							WSum += WgtArr[k];
+							++S.ActiveInf;
+						}
+						if (WSum < 1e-4f)
+						{
+							++ZeroWeightCount;
+							continue;
+						}
+						for (int32 k = 0; k < S.ActiveInf; ++k) S.Weights[k] /= WSum;
+						Samples.Add(S);
+					}
+
+					if (OobBoneCount > 0)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("bone_index_oob"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) had %d out-of-bounds bone indices (NumBones=%d)"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), OobBoneCount, NumBones),
+							TEXT("skinning"));
+					}
+					if (ZeroWeightCount > 0 && Samples.Num() > 0 && ZeroWeightCount > Samples.Num() / 4)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("zero_weight_vertices"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) had %d zero-weight vertices (likely wrong BoneWeightsTexture/UV for this LOD)"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), ZeroWeightCount),
+							TEXT("skinning"));
+					}
+
+					float WorstDist = 0.0f;
+					int32 WorstFrame = -1;
+					int32 WorstBone = -1;
+					float WorstScale = 1.0f;
+					float WorstMinScale = 1.0f;
+					float WorstMaxScale = 1.0f;
+					int32 ExtremeScaleFrame = -1;
+					int32 ExtremeScaleBone = -1;
+					bool bFoundNaN = false;
+					int32 NaNFrame = -1;
+
+					TArray<FVector3f> FrameAnimPos;
+					TArray<FVector3f> FrameAxis;
+					TArray<float> FrameAngle;
+					TArray<float> FrameScale;
+					FrameAnimPos.SetNumUninitialized(NumBones);
+					FrameAxis.SetNumUninitialized(NumBones);
+					FrameAngle.SetNumUninitialized(NumBones);
+					FrameScale.SetNumUninitialized(NumBones);
+
+					for (int32 F = 0; F < NumFrames; ++F)
+					{
+						const int32 BaseTexel = (F + 1) * BoneRPF * PosView->Width;
+						for (int32 b = 0; b < NumBones; ++b)
+						{
+							const int32 T = BaseTexel + b;
+							const FVector4f PEnc = PosView->Sample(T % PosView->Width, T / PosView->Width);
+							const FVector4f REnc = RotView->Sample(T % RotView->Width, T / RotView->Width);
+							FrameAnimPos[b] = FVector3f(PEnc.X * SizeBBox.X + MinBBox.X, PEnc.Y * SizeBBox.Y + MinBBox.Y, PEnc.Z * SizeBBox.Z + MinBBox.Z);
+							FrameAxis[b] = FVector3f(REnc.X * 2.0f - 1.0f, REnc.Y * 2.0f - 1.0f, REnc.Z * 2.0f - 1.0f);
+							FrameAngle[b] = REnc.W;
+							const float Sc = bAllAlphaOne ? 1.0f : FMath::Pow(2.0f, 4.0f * (PEnc.W - 0.5f));
+							FrameScale[b] = Sc;
+							if (!bAllAlphaOne)
+							{
+								if (Sc > WorstMaxScale) { WorstMaxScale = Sc; ExtremeScaleFrame = F; ExtremeScaleBone = b; }
+								if (Sc < WorstMinScale) { WorstMinScale = Sc; ExtremeScaleFrame = F; ExtremeScaleBone = b; }
+							}
+						}
+
+						for (const FVertSample& S : Samples)
+						{
+							FVector3f OutPos = FVector3f::ZeroVector;
+							for (int32 k = 0; k < S.ActiveInf; ++k)
+							{
+								const int32 Bi = S.Bones[k];
+								const FVector3f Local = S.Pos - RefPos[Bi];
+								const FVector3f Rot = RotateAxisAngleCpu(Local, FrameAxis[Bi], FrameAngle[Bi]);
+								const FVector3f Skinned = Rot * FrameScale[Bi] + FrameAnimPos[Bi];
+								OutPos += Skinned * S.Weights[k];
+							}
+							if (!IsFinite3(OutPos))
+							{
+								bFoundNaN = true;
+								NaNFrame = F;
+								break;
+							}
+							const float Dist = OutPos.Size();
+							if (Dist > WorstDist)
+							{
+								WorstDist = Dist;
+								WorstFrame = F;
+								WorstBone = S.ActiveInf > 0 ? S.Bones[0] : -1;
+								WorstScale = S.ActiveInf > 0 ? FrameScale[S.Bones[0]] : 1.0f;
+							}
+						}
+						if (bFoundNaN) break;
+					}
+
+					if (!bAllAlphaOne && (WorstMaxScale > 3.5f || WorstMinScale < 0.05f))
+					{
+						AddIssue(Issues, TEXT("warning"), TEXT("extreme_bone_scale"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) bone scale out of [0.05, 3.5]: min=%.3f max=%.3f at %s bone=%d"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), WorstMinScale, WorstMaxScale, *ResolveAnimLabelForFrame(Att, ExtremeScaleFrame), ExtremeScaleBone),
+							TEXT("skinning"));
+					}
+
+					if (bFoundNaN)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("skinned_nan_inf"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) produced NaN/Inf at %s"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), *ResolveAnimLabelForFrame(Att, NaNFrame)),
+							TEXT("skinning"));
+					}
+					else if (WorstDist > ExplodeThreshold)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("exploded_vertex"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) EXPLODED max_dist=%.1f (mesh_radius=%.1f) at %s bone=%d scale=%.2f"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), WorstDist, MeshRadius, *ResolveAnimLabelForFrame(Att, WorstFrame), WorstBone, WorstScale),
+							TEXT("skinning"));
+					}
+				}
+				else
+				{
+					if (!VertPosTex && Att) VertPosTex = Att->VertexPositionTexture.LoadSynchronous();
+					const FTextureSourceView* PosView = GetTexView(VertPosTex);
+					if (!PosView)
+					{
+						++Stats.SkippedNoTexSections;
+						continue;
+					}
+
+					const int32 MatVertRPF = FMath::RoundToInt(ReadEffectiveScalar(MI, MassBattleATTParamNames::RowsPerFrame, 0.0f));
+					if (Att && Att->VertexRowsPerFrame > 0 && MatVertRPF > 0 && MatVertRPF != Att->VertexRowsPerFrame)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("mi_att_rpf_mismatch"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) MI RowsPerFrame=%d != ATT %s VertexRowsPerFrame=%d"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), MatVertRPF, *Att->GetName(), Att->VertexRowsPerFrame),
+							TEXT("material"));
+					}
+					const int32 VertRPF = FMath::Max(1, MatVertRPF > 0 ? MatVertRPF : (Att ? Att->VertexRowsPerFrame : 1));
+					CheckUnitAnimData(Att, NumFrames, PosView, VertRPF, 0);
+					++Stats.SimulatedVertSections;
+
+					const int32 SecStart = Sec.MinVertexIndex;
+					const int32 SecEnd = FMath::Min<int32>(Sec.MaxVertexIndex + 1, NumVerts);
+					const int32 Stride = 1;
+
+					float WorstDist = 0.0f;
+					int32 WorstFrame = -1;
+					bool bFoundNaN = false;
+					int32 NaNFrame = -1;
+
+					for (int32 F = 0; F < NumFrames; ++F)
+					{
+						const float VOffset = static_cast<float>(F * VertRPF) / static_cast<float>(PosView->Height);
+						for (int32 v = SecStart; v < SecEnd; v += Stride)
+						{
+							const FVector3f VPos = LOD.VertexBuffers.PositionVertexBuffer.VertexPosition(v);
+							const FVector2f UV = LOD.VertexBuffers.StaticMeshVertexBuffer.GetVertexUV(v, UVChan);
+							const FVector4f PEnc = PosView->SampleUV(UV.X, UV.Y + VOffset);
+							const FVector3f OutPos = VPos + FVector3f(PEnc.X * SizeBBox.X + MinBBox.X, PEnc.Y * SizeBBox.Y + MinBBox.Y, PEnc.Z * SizeBBox.Z + MinBBox.Z);
+							if (!IsFinite3(OutPos))
+							{
+								bFoundNaN = true;
+								NaNFrame = F;
+								break;
+							}
+							const float Dist = OutPos.Size();
+							if (Dist > WorstDist)
+							{
+								WorstDist = Dist;
+								WorstFrame = F;
+							}
+						}
+						if (bFoundNaN) break;
+					}
+
+					if (bFoundNaN)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("skinned_nan_inf"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) VertexVAT NaN/Inf at %s"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), *ResolveAnimLabelForFrame(Att, NaNFrame)),
+							TEXT("skinning"));
+					}
+					else if (WorstDist > ExplodeThreshold)
+					{
+						AddIssue(Issues, TEXT("error"), TEXT("exploded_vertex"),
+							FString::Printf(TEXT("LOD%d sec%d (%s) VertexVAT EXPLODED max_dist=%.1f (mesh_radius=%.1f) at %s"),
+								LodIdx, Sec.MaterialIndex, *MI->GetName(), WorstDist, MeshRadius, *ResolveAnimLabelForFrame(Att, WorstFrame)),
+							TEXT("skinning"));
+					}
+				}
+			}
+		}
+	}
+
+	if (Issues.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+	Entry->SetStringField(TEXT("unit"), UnitName);
+	Entry->SetStringField(TEXT("unit_path"), Unit->GetPathName());
+	Entry->SetNumberField(TEXT("subtype"), Unit->SubType.Index);
+	Entry->SetStringField(TEXT("renderer"), RendererName);
+	Entry->SetBoolField(TEXT("is_bone_cs"), BoneAtt != nullptr);
+	Entry->SetNumberField(TEXT("num_lods"), bHasRenderData ? RenderData->LODResources.Num() : 0);
+	Entry->SetArrayField(TEXT("issues"), Issues);
+	return Entry;
+}
+
+static FString RunAllUnitsVatSkinningAudit(const TSharedPtr<FJsonObject>& Spec)
+{
+	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+	IAssetRegistry& AR = AssetRegistryModule.Get();
+
+	TMap<FString, UMassBattleATTDataAsset*> AttByTex;
+	TMap<FString, UMassBattleATTDataAsset*> AttByMesh;
+	{
+		FARFilter AttFilter;
+		AttFilter.ClassPaths.Add(UMassBattleATTDataAsset::StaticClass()->GetClassPathName());
+		AttFilter.PackagePaths.Add(FName(TEXT("/Game/Unit")));
+		AttFilter.bRecursivePaths = true;
+		TArray<FAssetData> AttAssets;
+		AR.GetAssets(AttFilter, AttAssets);
+		for (const FAssetData& AD : AttAssets)
+		{
+			UMassBattleATTDataAsset* Att = Cast<UMassBattleATTDataAsset>(AD.GetAsset());
+			if (!Att) continue;
+			if (UTexture2D* T = Att->BonePositionTexture.LoadSynchronous()) AttByTex.Add(T->GetPathName(), Att);
+			if (UTexture2D* T = Att->VertexPositionTexture.LoadSynchronous()) AttByTex.Add(T->GetPathName(), Att);
+			if (UStaticMesh* SM = Att->StaticMesh.LoadSynchronous()) AttByMesh.Add(SM->GetPathName(), Att);
+		}
+	}
+
+	const FString Query = GetStringField(Spec, TEXT("query"));
+	const FString OutputPath = GetStringField(Spec, TEXT("output_path"));
+
+	FARFilter UnitFilter;
+	UnitFilter.ClassPaths.Add(UMassBattleAgentConfigDataAsset::StaticClass()->GetClassPathName());
+	UnitFilter.PackagePaths.Add(FName(TEXT("/Game/Unit")));
+	UnitFilter.bRecursivePaths = true;
+	TArray<FAssetData> UnitAssets;
+	AR.GetAssets(UnitFilter, UnitAssets);
+
+	TMap<FString, FTextureSourceView> TexCache;
+	TArray<TSharedPtr<FJsonValue>> FailedUnits;
+	FAuditStats Stats;
+	int32 Scanned = 0;
+
+	for (const FAssetData& AD : UnitAssets)
+	{
+		const FString Name = AD.AssetName.ToString();
+		if (Name.StartsWith(TEXT("BP_Source_")) || Name.StartsWith(TEXT("BP_UnitSource_")))
+		{
+			continue;
+		}
+		if (!Query.IsEmpty() && !AD.PackageName.ToString().Contains(Query, ESearchCase::IgnoreCase))
+		{
+			continue;
+		}
+		UMassBattleAgentConfigDataAsset* Unit = Cast<UMassBattleAgentConfigDataAsset>(AD.GetAsset());
+		if (!Unit) continue;
+		++Scanned;
+
+		if (TSharedPtr<FJsonObject> FailObj = AuditUnitRuntimeVatSkinning(Unit, AttByTex, AttByMesh, TexCache, Stats))
+		{
+			FailedUnits.Add(MakeShared<FJsonValueObject>(FailObj));
+		}
+	}
+
+	TSharedPtr<FJsonObject> StatsObj = MakeShared<FJsonObject>();
+	StatsObj->SetNumberField(TEXT("units_with_bone_cs"), Stats.UnitsWithBoneCS);
+	StatsObj->SetNumberField(TEXT("units_with_renderdata"), Stats.UnitsWithRenderData);
+	StatsObj->SetNumberField(TEXT("units_missing_renderdata"), Stats.UnitsMissingRenderData);
+	StatsObj->SetNumberField(TEXT("simulated_bone_sections"), Stats.SimulatedBoneSections);
+	StatsObj->SetNumberField(TEXT("simulated_vert_sections"), Stats.SimulatedVertSections);
+	StatsObj->SetNumberField(TEXT("skipped_non_vat_sections"), Stats.SkippedNonVatSections);
+	StatsObj->SetNumberField(TEXT("skipped_no_tex_sections"), Stats.SkippedNoTexSections);
+
+	TSharedPtr<FJsonObject> Result = MakeResult(true);
+	Result->SetStringField(TEXT("inspection_type"), TEXT("all_units_vat_skinning_audit"));
+	Result->SetNumberField(TEXT("scanned"), Scanned);
+	Result->SetNumberField(TEXT("failed_count"), FailedUnits.Num());
+	Result->SetObjectField(TEXT("stats"), StatsObj);
+	Result->SetArrayField(TEXT("failed_units"), FailedUnits);
+
+	const FString JsonOut = ToJsonString(Result);
+	if (!OutputPath.IsEmpty())
+	{
+		FFileHelper::SaveStringToFile(JsonOut, *OutputPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+	}
+	return JsonOut;
+}
+} // namespace MassBattleActorUnitEditorMCP
+
 FString UMassBattleUnitEditorMCPApi::MCP_EditorInspectVatAnimation(const FString& SpecJson)
 {
 	TSharedPtr<FJsonObject> Spec = MassBattleActorUnitEditorMCP::ParseObject(SpecJson);
 	if (!Spec.IsValid())
 	{
 		return MassBattleActorUnitEditorMCP::MakeError(TEXT("SpecJson is not valid JSON."));
+	}
+
+	bool bAuditAllUnits = false;
+	Spec->TryGetBoolField(TEXT("audit_all_units"), bAuditAllUnits);
+	if (bAuditAllUnits)
+	{
+		return MassBattleActorUnitEditorMCP::RunAllUnitsVatSkinningAudit(Spec);
 	}
 
 	FString VatDataPath = MassBattleActorUnitEditorMCP::GetStringField(Spec, TEXT("vat_data_asset"));
@@ -3158,6 +4299,97 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorInspectVatAnimation(const FString
 	{
 		MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("warning"), TEXT("noncanonical_soldier_animation_profile"),
 			TEXT("The VAT data asset does not contain exactly the 10 canonical /Game/Unit/Action/Solider animations."), TEXT("vat_data_asset"));
+	}
+
+	const FString UnitAssetPath = MassBattleActorUnitEditorMCP::GetStringField(Spec, TEXT("unit_asset"));
+	if (!UnitAssetPath.IsEmpty())
+	{
+		UMassBattleAgentConfigDataAsset* UnitAsset = MassBattleActorUnitEditorMCP::LoadAsset<UMassBattleAgentConfigDataAsset>(UnitAssetPath);
+		if (!UnitAsset)
+		{
+			MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("error"), TEXT("invalid_unit_asset"),
+				FString::Printf(TEXT("unit_asset could not be loaded: %s"), *UnitAssetPath), TEXT("unit_asset"));
+		}
+		else
+		{
+			if (UClass* RendererClass = UnitAsset->Visualize.RendererClass.LoadSynchronous())
+			{
+				if (const AMassBattleAgentRenderer* RendererCdo = RendererClass->GetDefaultObject<AMassBattleAgentRenderer>())
+				{
+					if (const UStaticMesh* AgentMesh = RendererCdo->AgentMesh.Get())
+					{
+						bool bUsesCsMaster = false;
+						for (const FStaticMaterial& Slot : AgentMesh->GetStaticMaterials())
+						{
+							if (const UMaterialInterface* BaseMat = Slot.MaterialInterface ? Slot.MaterialInterface->GetBaseMaterial() : nullptr)
+							{
+								if (BaseMat->GetPathName().Contains(TEXT("M_VATMaster_CS")))
+								{
+									bUsesCsMaster = true;
+									break;
+								}
+							}
+						}
+						if (bUsesCsMaster && (!RendererCdo->BoneAnimDataAsset || RendererCdo->BoneRendererMaterials.IsEmpty()))
+						{
+							MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("error"), TEXT("cs_mat_without_bone_att"),
+								TEXT("Runtime RendererClass uses M_VATMaster_CS but BoneAnimDataAsset or BoneRendererMaterials is empty."),
+								TEXT("unit_asset"));
+						}
+					}
+				}
+			}
+
+			const FAnimsData& AnimsData = UnitAsset->AnimShared.AnimData;
+			const TPair<const TCHAR*, const FAnimData*> Buckets[] = {
+				{ TEXT("IdleAnimData"), &AnimsData.IdleAnimData },
+				{ TEXT("MoveAnimData"), &AnimsData.MoveAnimData },
+				{ TEXT("FallAnimData"), &AnimsData.FallAnimData },
+				{ TEXT("AppearAnimData"), &AnimsData.AppearAnimData },
+				{ TEXT("AttackAnimData"), &AnimsData.AttackAnimData },
+				{ TEXT("HitAnimData"), &AnimsData.HitAnimData },
+				{ TEXT("DeathAnimData"), &AnimsData.DeathAnimData },
+				{ TEXT("OtherAnimData"), &AnimsData.OtherAnimData }
+			};
+			for (const auto& BucketPair : Buckets)
+			{
+				for (int32 Slot = 0; Slot < AnimationHelpers::SlotsPerBucket; ++Slot)
+				{
+					const FVector4f Vec = AnimationHelpers::GetDataFromIndex(*BucketPair.Value, Slot);
+					if (Vec.X < 0.0f || (Vec.X == 0.0f && Vec.Y == 0.0f && Vec.Z == 0.0f && Vec.W == 0.0f))
+					{
+						continue;
+					}
+					if (Vec.W < Vec.Z)
+					{
+						MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("error"), TEXT("anim_end_lt_start"),
+							FString::Printf(TEXT("%s.Anim%d has EndFrame (%g) < StartFrame (%g)."), BucketPair.Key, Slot, Vec.W, Vec.Z),
+							TEXT("unit_asset"));
+					}
+					if (Vec.Z < 0.0f || Vec.W >= VatData->NumFrames || Vec.Z >= VatData->NumFrames)
+					{
+						MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("error"), TEXT("anim_exceeds_att_frames"),
+							FString::Printf(TEXT("%s.Anim%d frame range [%g, %g] exceeds ATT NumFrames (%d)."), BucketPair.Key, Slot, Vec.Z, Vec.W, VatData->NumFrames),
+							TEXT("unit_asset"));
+					}
+					const int32 AnimIdx = FMath::RoundToInt(Vec.X);
+					if (!VatData->Animations.IsValidIndex(AnimIdx))
+					{
+						MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("error"), TEXT("anim_index_oob"),
+							FString::Printf(TEXT("%s.Anim%d animation index %d is out of ATT bounds."), BucketPair.Key, Slot, AnimIdx),
+							TEXT("unit_asset"));
+					}
+					else if (FMath::RoundToInt(Vec.Z) != VatData->Animations[AnimIdx].StartFrame
+						|| FMath::RoundToInt(Vec.W) != VatData->Animations[AnimIdx].EndFrame)
+					{
+						MassBattleActorUnitEditorMCP::AddIssue(Issues, TEXT("error"), TEXT("anim_mismatch_att_slot"),
+							FString::Printf(TEXT("%s.Anim%d frames [%g, %g] do not match ATT slot %d [%d, %d]."),
+								BucketPair.Key, Slot, Vec.Z, Vec.W, AnimIdx, VatData->Animations[AnimIdx].StartFrame, VatData->Animations[AnimIdx].EndFrame),
+							TEXT("unit_asset"));
+					}
+				}
+			}
+		}
 	}
 
 	const bool bHealthy = !MassBattleActorUnitEditorMCP::HasErrors(Issues);

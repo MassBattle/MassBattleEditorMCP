@@ -27,7 +27,7 @@
     },
     {
       "id": "merge_animshared",
-      "tool": "MCP_UnitPlanMergeUpdate",
+      "tool": "MCP_UnitMergeUpdate",
       "description": "Union-merge AnimShared.AnimData into the existing unit without touching unrelated fields."
     }
   ],

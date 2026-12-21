@@ -1,10 +1,15 @@
 #include "BatchEffects/MassBattleBatchFxTestActor.h"
+#include "Materials/MaterialInterface.h"
+#include "NiagaraSystem.h"
 
 #include "Camera/CameraComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "UnrealClient.h"
+#include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
 #include "FuncLibs/MassBattleFuncLib.h"
 #include "FuncLibs/MassBattleTagHelpers.h"
 #include "Fragments/FxHostConfig.h"
@@ -23,6 +28,27 @@
 #include "Subsystems/MassBattleSubsystem.h"
 #include "Tasks/MassBattleBPTaskAgentsChaseAttack.h"
 #include "TimerManager.h"
+
+#include "Editor.h"
+#include "PlayInEditorDataTypes.h"
+#include "Settings/LevelEditorPlaySettings.h"
+#include "HAL/IConsoleManager.h"
+
+static FAutoConsoleCommand BatchAcceptancePlay(TEXT("MBF.PlayBatchAcceptance"),
+	TEXT("Run the open acceptance level in a PIE game viewport."),
+	FConsoleCommandDelegate::CreateLambda([]()
+	{
+		if (GEditor && !GEditor->PlayWorld && FParse::Param(FCommandLine::Get(), TEXT("CaptureBatchAcceptance")))
+		{
+			FRequestPlaySessionParams Params;
+			auto* PlaySettings = NewObject<ULevelEditorPlaySettings>();
+			PlaySettings->NewWindowWidth = 1600;
+			PlaySettings->NewWindowHeight = 960;
+			PlaySettings->CenterNewWindow = true;
+			Params.EditorPlaySettings = PlaySettings;
+			GEditor->RequestPlaySession(Params);
+		}
+	}));
 
 namespace
 {
@@ -400,9 +426,9 @@ namespace
 		}
 
 		for (const TPair<const TCHAR*, int32> Entry : {
-			TPair<const TCHAR*, int32>(TEXT("InfantryFlashBurst"), 42),
-			TPair<const TCHAR*, int32>(TEXT("InfantryTracerBurst"), 43),
-			TPair<const TCHAR*, int32>(TEXT("TankMuzzleRingBurst"), 44)})
+			TPair<const TCHAR*, int32>(TEXT("InfantryFlashBurst"), 192),
+			TPair<const TCHAR*, int32>(TEXT("InfantryTracerBurst"), 194),
+			TPair<const TCHAR*, int32>(TEXT("HeavyBlast"), 193), TPair<const TCHAR*, int32>(TEXT("Body"), 195), TPair<const TCHAR*, int32>(TEXT("Smoke"), 196)})
 		{
 			AMassBattleFxRenderer* Renderer = MassBattleSubsystem->FxRenderers.FindRef(Entry.Value);
 			if (!IsValid(Renderer))
@@ -424,14 +450,51 @@ namespace
 			for (const TPair<int32, FFxRenderBatchData>& BatchPair : Renderer->SpawnedRenderBatches)
 			{
 				const FFxRenderBatchData& Batch = BatchPair.Value;
-				PendingBurstEvents += Batch.LocationArray_Burst.Num();
+				if (Entry.Value == 195 && FParse::Param(FCommandLine::Get(), TEXT("FxMovie")))
+                {
+                    // PIE only. Sample actual attached rocket positions in world space.
+                    for (int32 Slot=0; Slot<Batch.LocationArray_Attached.Num(); ++Slot)
+                    {
+                        if (!Batch.IsHiddenArray_Attached.IsValidIndex(Slot) || Batch.IsHiddenArray_Attached[Slot]) continue;
+                        const FVector Pos(Batch.LocationArray_Attached[Slot]);
+                        if (Pos.IsNearlyZero() || Pos.ContainsNaN()) continue;
+                        if (Slot == 0) UE_LOG(LogTemp, Display,TEXT("FX_MOVIE_POSITION %s"), *Pos.ToString());
+                        if (!FParse::Param(FCommandLine::Get(), TEXT("FxRocketMovie"))) continue;
+                        FFxConfig Trail;
+                        Trail.SubType = EESubType::SubType1;
+                        Trail.SubType_Index = 196;
+                        Trail.StyleType_Index = 41;
+                        Trail.bAttached = false;
+                        Trail.bDespawnWhenNoParent = false;
+                        Trail.bLockstepNetworked = false;
+                        Trail.LifeSpan = 1.f;
+                        Trail.Transform.SetScale3D(FVector3f(0.68f));
+                        UMassBattleFuncLib::SpawnBatchedFx(TestActor->GetWorld(), Trail,Pos,FRotator::ZeroRotator,FEntityHandle(),FEntityHandle());
+                    }
+                }
+                PendingBurstEvents += Batch.LocationArray_Burst.Num();
 				UNiagaraComponent* NiagaraComponent = Batch.SpawnedNiagaraSystem;
 				if (!IsValid(NiagaraComponent))
 				{
 					continue;
 				}
 
-				++ValidComponents;
+				if (FParse::Param(FCommandLine::Get(), TEXT("CaptureBatchAcceptance")) && NiagaraComponent->IsActive())
+                {
+                    static TSet<FString> Logged;
+                    TArray<UMaterialInterface*> Materials;
+                    NiagaraComponent->GetUsedMaterials(Materials);
+                    for (UMaterialInterface* Mat : Materials)
+                    {
+                        const FString Key = GetPathNameSafe(NiagaraComponent->GetAsset()) + TEXT(" ") + GetPathNameSafe(Mat);
+                        if (!Logged.Contains(Key))
+                        {
+                            Logged.Add(Key);
+                            UE_LOG(LogTemp, Display, TEXT("FX9_ACTIVE %s"), *Key);
+                        }
+                    }
+                }
+                ++ValidComponents;
 				ActiveComponents += NiagaraComponent->IsActive() ? 1 : 0;
 				PRAGMA_DISABLE_DEPRECATION_WARNINGS
 				if (const FNiagaraSystemInstance* SystemInstance = NiagaraComponent->GetSystemInstance())
@@ -500,7 +563,7 @@ namespace
 			InstantAttackTargetTeam,
 			InstantAttackFormationSearchRadius);
 
-		if (AttackerResults.Num() != InstantAttackExpectedAttackers || TargetResults.IsEmpty())
+		if (AttackerResults.Num() != (FParse::Param(FCommandLine::Get(), TEXT("FxMovie")) ? 1 : InstantAttackExpectedAttackers) || TargetResults.IsEmpty())
 		{
 			UE_LOG(LogMassBattleEditorMCP, Display,
 				TEXT("[InstantAttackBatchAcceptance] Waiting for Mass formations: attackers=%d/%d targets=%d."),
@@ -558,7 +621,7 @@ namespace
 			InstantAttackAttackerTeam,
 			AcceptanceDiagnosticsSearchRadius);
 		UE_LOG(LogMassBattleEditorMCP, Display,
-			TEXT("[InstantAttackBatchAcceptance] Native ChaseAttack issued: attackers=%d target-team=%d. The harness spawned no FX; all SubType 42/43/44 events must come from unit attack configuration."),
+			TEXT("[InstantAttackBatchAcceptance] Native ChaseAttack issued: attackers=%d target-team=%d. The harness spawned no FX; all SubType 192/194/193 events must come from unit attack configuration."),
 			Attackers.Num(),
 			InstantAttackTargetTeam);
 		return true;
@@ -622,6 +685,47 @@ void AMassBattleBatchFxTestActor::BeginPlay()
 			PlayerController->SetViewTargetWithBlend(this, 0.0f);
 		}
 
+		if (FParse::Param(FCommandLine::Get(), TEXT("CaptureBatchAcceptance")))
+		{
+			FTimerHandle CaptureHandle;
+			GetWorldTimerManager().SetTimer(CaptureHandle, FTimerDelegate::CreateWeakLambda(this, [this, Frame = 0]() mutable
+			{
+				int32 Limit = 78;
+                FParse::Value(FCommandLine::Get(), TEXT("MovieFrames="), Limit);
+                if (FScreenshotRequest::IsScreenshotRequested()) return;
+                if (++Frame > Limit)
+				{
+					GEditor->RequestEndPlayMap();
+					return;
+				}
+				if (FScreenshotRequest::IsScreenshotRequested()) return;
+				auto* PC = UGameplayStatics::GetPlayerController(this, 0);
+				if (!PC) return;
+				PC->SetViewTarget(this);
+				float CenterX = -420.f, Distance = 1050.f;
+				FParse::Value(FCommandLine::Get(), TEXT("BatchCenter="), CenterX);
+				FParse::Value(FCommandLine::Get(), TEXT("BatchDistance="), Distance);
+				float Height = 20.f;
+                FParse::Value(FCommandLine::Get(), TEXT("MovieHeight="), Height);
+                const FVector Focus(CenterX, 0, Height);
+				const FVector Eye = Focus + FVector(-0.24, -0.8, 0.71) * Distance;
+				OverviewCamera->SetRelativeLocation(Eye);
+				OverviewCamera->SetRelativeRotation((Focus-Eye).Rotation());
+				OverviewCamera->FieldOfView = 54.f;
+                if (FParse::Param(FCommandLine::Get(),TEXT("FxMovie")))
+                {
+                    OverviewCamera->SetProjectionMode(ECameraProjectionMode::Orthographic);
+                    OverviewCamera->SetOrthoWidth(Distance);
+                    const FVector Offset(0., -1450., 3000.);
+                    OverviewCamera->SetWorldLocationAndRotation(Focus+Offset,(-Offset).Rotation());
+                }
+				FString Folder = TEXT("BatchCapture");
+                FParse::Value(FCommandLine::Get(), TEXT("MovieDir="), Folder);
+                const FString File = FPaths::ProjectSavedDir() / FPaths::GetCleanFilename(Folder) / FString::Printf(TEXT("Shot%03d.png"), Frame);
+				FScreenshotRequest::RequestScreenshot(FPaths::ConvertRelativePathToFull(File), false, false);
+			}), FParse::Param(FCommandLine::Get(), TEXT("FxMovie")) ? 1.f/30.f : 0.055f, true, 0.5f);
+		}
+
 		for (const float RetryDelay : {0.5f, 1.5f, 3.0f, 5.0f})
 		{
 			FTimerHandle RetryHandle;
@@ -660,7 +764,7 @@ void AMassBattleBatchFxTestActor::BeginPlay()
 		}
 
 		UE_LOG(LogMassBattleEditorMCP, Display,
-			TEXT("[InstantAttackBatchAcceptance] Harness started. It will issue native ChaseAttack for 64 mixed attackers and observe SubTypes 42/43/44; direct FX spawning is disabled."));
+			TEXT("[InstantAttackBatchAcceptance] Harness started. It will issue native ChaseAttack for 64 mixed attackers and observe SubTypes 192/194/193; direct FX spawning is disabled."));
 		return;
 	}
 

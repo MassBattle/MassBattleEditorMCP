@@ -1,5 +1,6 @@
 // Copyright (c) 2025-2026 Winyunq. All rights reserved.
 #include "MassBattleUnitEditorMCPApi.h"
+#include "MassBattleUnitSource.h"
 
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
@@ -23,6 +24,8 @@
 #include "MassBattleUnitMCPApi.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionTextureBase.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInterface.h"
@@ -1001,7 +1004,7 @@ static TArray<FLODDataEd> ParseLODSettingsForBake(const TSharedPtr<FJsonObject>&
 		DefaultLOD.LODIndex = 0;
 		DefaultLOD.ScreenSize = 0.0f;
 		DefaultLOD.AnimBlendLevel = 2;
-		DefaultLOD.Mode = EVATBakeMode::VertexMode;
+		DefaultLOD.Mode = EVATBakeMode::BoneMode;
 		Settings.Add(DefaultLOD);
 	}
 	return Settings;
@@ -1239,6 +1242,7 @@ static int32 UpdateVatMaterialsForLOD(UStaticMesh* StaticMesh, UMassBattleATTDat
 			SetMaterialTextureParameter(MaterialInstance, TEXT("NormalTexture"), DataAsset->VertexNormalTexture.LoadSynchronous());
 		}
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("BoneMode"), LOD.Mode == EVATBakeMode::BoneMode);
+		SetMaterialStaticSwitch(MaterialInstance, TEXT("VertMode"), LOD.Mode == EVATBakeMode::VertexMode);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseVAT"), true);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("AutoPlay"), false);
 		SetMaterialStaticSwitch(MaterialInstance, TEXT("UseUV0"), DataAsset->UVChannel == 0);
@@ -1282,7 +1286,7 @@ static TSharedPtr<FJsonObject> BakeVatWithMassBattleToolsFlow(
 		return Root;
 	}
 
-	const float SampleRate = FloatFieldByNamesOrDefault(Spec, { TEXT("vat_sample_rate"), TEXT("sample_rate"), TEXT("VATSampleRate") }, 30.0f);
+	const float SampleRate = FloatFieldByNamesOrDefault(Spec, { TEXT("vat_sample_rate"), TEXT("sample_rate"), TEXT("VATSampleRate") }, 24.0f);
 	const int32 UVChannel = FMath::Clamp(IntFieldByNamesOrDefault(Spec, { TEXT("vat_uv_channel"), TEXT("uv_channel"), TEXT("VATUVChannel") }, 1), 0, 3);
 	const bool bEnforcePowerOfTwo = BoolFieldByNamesOrDefault(Spec, { TEXT("enforce_power_of_two"), TEXT("EnforcePowerOfTwo") }, false);
 	const int32 MaxHeight = FMath::Max(1, IntFieldByNamesOrDefault(Spec, { TEXT("vat_max_height"), TEXT("max_height") }, 8192));
@@ -1822,7 +1826,7 @@ static UTexture2D* FindTextureParameter2D(UMaterialInterface* Material, const TA
 
 static bool TextureNameMatchesAnyToken(UTexture2D* Texture, const TArray<FString>& Tokens)
 {
-	if (!Texture || Texture->GetPathName().StartsWith(TEXT("/InterchangeAssets/gltf/Textures/T_White_srgb")))
+	if (!Texture || Texture->GetPathName().StartsWith(TEXT("/InterchangeAssets/")))
 	{
 		return false;
 	}
@@ -1830,7 +1834,14 @@ static bool TextureNameMatchesAnyToken(UTexture2D* Texture, const TArray<FString
 	const FString TextureName = Texture->GetName();
 	for (const FString& Token : Tokens)
 	{
-		if (!Token.IsEmpty() && TextureName.Contains(Token, ESearchCase::IgnoreCase))
+		if (Token.IsEmpty())
+		{
+			continue;
+		}
+		const bool bMatches = Token.StartsWith(TEXT("_"))
+			? TextureName.EndsWith(Token, ESearchCase::IgnoreCase) || TextureName.Contains(Token + TEXT("_"), ESearchCase::IgnoreCase)
+			: TextureName.Contains(Token, ESearchCase::IgnoreCase);
+		if (bMatches)
 		{
 			return true;
 		}
@@ -1950,6 +1961,25 @@ static UTexture2D* ResolveSourceMaterialTexture2D(
 	if (UTexture2D* Texture = FindTextureParameter2D(Material, ParameterNames))
 	{
 		return Texture;
+	}
+	if (UMaterial* Source = Cast<UMaterial>(Material); Source && ParameterNames.Contains(FName(TEXT("BaseColorTex"))))
+	{
+		UMaterialExpression* ColorInput = UMaterialEditingLibrary::GetMaterialPropertyInputNode(Source, MP_BaseColor);
+		if (const UMaterialExpressionMaterialFunctionCall* Function = Cast<UMaterialExpressionMaterialFunctionCall>(ColorInput))
+		{
+			const FFunctionExpressionInput* BaseColor = Function->FunctionInputs.FindByPredicate([](const FFunctionExpressionInput& Input)
+			{
+				return Input.ExpressionInput && Input.ExpressionInput->InputName == FName(TEXT("BaseColorTexture"));
+			});
+			ColorInput = BaseColor ? BaseColor->Input.Expression : nullptr;
+		}
+		if (const UMaterialExpressionTextureBase* TextureInput = Cast<UMaterialExpressionTextureBase>(ColorInput))
+		{
+			if (UTexture2D* Texture = AsTexture2D(TextureInput->Texture))
+			{
+				return Texture;
+			}
+		}
 	}
 	return FindUsedTexture2D(Material, NameTokens, bAllowSingleTextureFallback);
 }
@@ -2908,7 +2938,7 @@ static void AddStrictAnimationAssetIssues(const TSharedPtr<FJsonObject>& Spec, T
 				AddIssue(Issues, TEXT("error"), TEXT("animation_not_found_or_not_sequence"), FString::Printf(TEXT("animations.%s[%d] is not a loadable AnimSequence: %s"), *Pair.Key, Index, *AnimPath), TEXT("animations"));
 				continue;
 			}
-			if (ExpectedSkeleton && AnimSequence->GetSkeleton() != ExpectedSkeleton)
+			if (ExpectedSkeleton && AnimSequence->GetSkeleton() != ExpectedSkeleton && !ExpectedSkeleton->IsCompatibleForEditor(AnimSequence->GetSkeleton()))
 			{
 				AddIssue(Issues, TEXT("error"), TEXT("animation_skeleton_mismatch"), FString::Printf(TEXT("animations.%s[%d] does not use the skeletal_mesh skeleton: %s"), *Pair.Key, Index, *AnimPath), TEXT("animations"));
 				continue;
@@ -3012,7 +3042,15 @@ static bool ResolveCreateVatSubType(const TSharedPtr<FJsonObject>& Spec, int32& 
 	}
 	if (!TargetUnitPath.IsEmpty())
 	{
-		UMassBattleAgentConfigDataAsset* Unit = Cast<UMassBattleAgentConfigDataAsset>(FSoftObjectPath(EnsureObjectPath(TargetUnitPath)).TryLoad());
+		UObject* Target = FSoftObjectPath(EnsureObjectPath(TargetUnitPath)).TryLoad();
+		UMassBattleAgentConfigDataAsset* Unit = Cast<UMassBattleAgentConfigDataAsset>(Target);
+		if (!Unit)
+		{
+			if (AMassBattleUnitSource* Source = AMassBattleUnitSource::Resolve(Target))
+			{
+				Unit = Source->UnitData;
+			}
+		}
 		if (!Unit)
 		{
 			OutError = FString::Printf(TEXT("target_unit could not be loaded for subtype resolution: %s"), *TargetUnitPath);
@@ -4646,6 +4684,16 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorDiscoverCompatibleAnimations(cons
 	return MassBattleUnitEditorMCP::ToJsonString(Root);
 }
 
+static FString ValidateUnitWrite(const FString& Path, const TSharedPtr<FJsonObject>& Fields)
+{
+	auto Input = MakeShared<FJsonObject>(*Fields);
+	const TSharedPtr<FJsonObject>* Existing = nullptr;
+	auto Options = Input->TryGetObjectField(TEXT("options"), Existing) ? MakeShared<FJsonObject>(**Existing) : MakeShared<FJsonObject>();
+	Options->SetBoolField(TEXT("dry_run"), true);
+	Input->SetObjectField(TEXT("options"), Options);
+	return UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(Path, MassBattleUnitEditorMCP::ToJsonString(Input), false);
+}
+
 FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanAddAnimationsToUnit(const FString& UnitPath, const FString& SpecJson)
 {
 	TSharedPtr<FJsonObject> Spec = MassBattleUnitEditorMCP::ParseObject(SpecJson);
@@ -4656,7 +4704,7 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanAddAnimationsToUnit(const FSt
 
 	TSharedPtr<FJsonObject> Root = MassBattleUnitEditorMCP::MakeSuccess();
 	Root->SetStringField(TEXT("unit_path"), UnitPath);
-	Root->SetStringField(TEXT("editor_workflow"), TEXT("MassBattleEditor.FindAndFillAnimSequences -> MassBattleEditor.CreateAnimsDataFromSequences -> UnitPlanMergeUpdate"));
+	Root->SetStringField(TEXT("editor_workflow"), TEXT("MassBattleEditor.FindAndFillAnimSequences -> MassBattleEditor.CreateAnimsDataFromSequences -> UnitMergeUpdate"));
 
 	FString FoundAnimsJson = MassBattleUnitEditorMCP::JsonObjectFieldToString(Spec, TEXT("found_anims"));
 	if (FoundAnimsJson.IsEmpty())
@@ -4745,7 +4793,7 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanAddAnimationsToUnit(const FSt
 	}
 
 	TSharedPtr<FJsonObject> MergePatch = MassBattleUnitEditorMCP::BuildAnimMergePatch(Spec, *AnimsData);
-	const FString MergePlanResult = UMassBattleUnitMCPApi::MCP_UnitPlanMergeUpdate(UnitPath, MassBattleUnitEditorMCP::ToJsonString(MergePatch));
+	const FString MergePlanResult = ValidateUnitWrite(UnitPath, MergePatch);
 	TSharedPtr<FJsonObject> MergePlanJson = MassBattleUnitEditorMCP::ParseObject(MergePlanResult);
 	if (!MergePlanJson.IsValid() || !MergePlanJson->GetBoolField(TEXT("success")))
 	{
@@ -4754,11 +4802,8 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanAddAnimationsToUnit(const FSt
 
 	bool bApplicable = false;
 	MergePlanJson->TryGetBoolField(TEXT("applicable"), bApplicable);
-	FString PlanId;
-	MergePlanJson->TryGetStringField(TEXT("plan_id"), PlanId);
 	Root->SetBoolField(TEXT("ready_to_plan"), true);
 	Root->SetBoolField(TEXT("applicable"), bApplicable);
-	Root->SetStringField(TEXT("plan_id"), PlanId);
 	Root->SetObjectField(TEXT("merge_patch"), MergePatch);
 	Root->SetObjectField(TEXT("merge_plan"), MergePlanJson);
 	return MassBattleUnitEditorMCP::ToJsonString(Root);
@@ -4786,7 +4831,7 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorValidateAddAnimationsToUnit(const
 	bool bReadyToPlan = false;
 	if (!Plan->TryGetBoolField(TEXT("ready_to_plan"), bReadyToPlan))
 	{
-		bReadyToPlan = bPlanSuccess && Plan->HasField(TEXT("plan_id"));
+		bReadyToPlan = bPlanSuccess && Plan->HasField(TEXT("merge_patch"));
 	}
 	if (!bReadyToPlan)
 	{
@@ -4828,13 +4873,8 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorApplyAddAnimationsToUnit(const FS
 		return PlanResult;
 	}
 
-	FString PlanId;
-	PlanJson->TryGetStringField(TEXT("plan_id"), PlanId);
-	if (PlanId.IsEmpty())
-	{
-		return PlanResult;
-	}
-	return UMassBattleUnitMCPApi::MCP_UnitApplyPlan(PlanId, bSaveAssets);
+	return UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(UnitPath,
+		MassBattleUnitEditorMCP::ToJsonString(PlanJson->GetObjectField(TEXT("merge_patch"))), bSaveAssets);
 }
 
 FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanCreateVatUnitFromSelection(const FString& OptionsJson)
@@ -5281,20 +5321,18 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanCreateVatUnit(const FString& 
 		Discovery->SetArrayField(TEXT("default_unit_patch_derivations"), DerivedDefaults);
 	}
 
-	TSharedPtr<FJsonObject> Options = MakeShared<FJsonObject>();
+	TSharedPtr<FJsonObject> Options = MassBattleUnitEditorMCP::GetOrCreateObjectField(UnitPatch, TEXT("options"));
 	Options->SetBoolField(TEXT("expected_before"), true);
 	bool bReplaceArrays = false;
 	Spec->TryGetBoolField(TEXT("replace_arrays"), bReplaceArrays);
 	Spec->TryGetBoolField(TEXT("replace_array_values"), bReplaceArrays);
 	Options->SetBoolField(TEXT("replace_arrays"), bReplaceArrays);
-	UnitPatch->SetObjectField(TEXT("options"), Options);
-
 	FString ExistingUnitPath;
 	MassBattleUnitEditorMCP::TryGetObjectPathSpec(Spec, { TEXT("target_unit"), TEXT("unit_path"), TEXT("existing_unit") }, ExistingUnitPath);
 	TSharedPtr<FJsonObject> ExistingMergePlan;
 	if (!ExistingUnitPath.IsEmpty())
 	{
-		const FString MergePlanResult = UMassBattleUnitMCPApi::MCP_UnitPlanMergeUpdate(ExistingUnitPath, MassBattleUnitEditorMCP::ToJsonString(UnitPatch));
+		const FString MergePlanResult = ValidateUnitWrite(ExistingUnitPath, UnitPatch);
 		ExistingMergePlan = MassBattleUnitEditorMCP::ParseObject(MergePlanResult);
 		if (ExistingMergePlan.IsValid())
 		{
@@ -5354,7 +5392,7 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorPlanCreateVatUnit(const FString& 
 	MassBattleUnitEditorMCP::AddStep(Steps, TEXT("update_vat_materials"), TEXT("UMassBattleATTBakeLibrary.UpdateMaterialInstanceFromDataAsset"), TEXT("planned"), TEXT("Write baked VAT and AnimData texture parameters into generated material instances."));
 	MassBattleUnitEditorMCP::AddStep(Steps, TEXT("duplicate_renderer"), TEXT("MCP_DuplicateClassAsset"), TEXT("planned"), TEXT("Duplicate or reuse a renderer Blueprint class for the unit subtype."));
 	MassBattleUnitEditorMCP::AddStep(Steps, TEXT("set_renderer_defaults"), TEXT("MCP_SetClassDefaultProperties"), TEXT("planned"), TEXT("Set renderer CDO mesh, Niagara system, and SubType after generated assets exist."));
-	MassBattleUnitEditorMCP::AddStep(Steps, TEXT("merge_unit_data"), TEXT("MCP_UnitPlanMergeUpdate"), ExistingUnitPath.IsEmpty() ? TEXT("planned_after_clone") : TEXT("done"), TEXT("Union-merge Visualize, LODShared, AnimShared, and any user unit_patch fields."));
+	MassBattleUnitEditorMCP::AddStep(Steps, TEXT("merge_unit_data"), TEXT("MCP_UnitMergeUpdate"), ExistingUnitPath.IsEmpty() ? TEXT("planned_after_clone") : TEXT("done"), TEXT("Union-merge Visualize, LODShared, AnimShared, and any user unit_patch fields."));
 
 	TSharedPtr<FJsonObject> Root = MassBattleUnitEditorMCP::MakeSuccess();
 	Root->SetStringField(TEXT("editor_workflow"), TEXT("MassBattleEditor VAT skeletal unit authoring plan"));
@@ -5808,7 +5846,7 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorApplyCreateVatUnit(const FString&
 	const FString RendererAssetName = MassBattleUnitEditorMCP::StringFieldOrDefault(Layout, TEXT("renderer_asset_name"), MassBattleUnitEditorMCP::AssetNameFromObjectPath(RendererClassPath));
 	const FString RendererPackagePath = MassBattleUnitEditorMCP::PackagePathFromObjectPath(RendererClassPath);
 	TArray<FString> GeneratedVatSavePaths;
-	int32 GeneratedVatSampleRate = 30;
+	int32 GeneratedVatSampleRate = 24;
 
 	bool bOverwriteExisting = false;
 	Spec->TryGetBoolField(TEXT("overwrite_existing"), bOverwriteExisting);
@@ -5930,7 +5968,7 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorApplyCreateVatUnit(const FString&
 		}
 		else
 		{
-			double SampleRateNumber = 30.0;
+			double SampleRateNumber = 24.0;
 			BakeResult->TryGetNumberField(TEXT("sample_rate"), SampleRateNumber);
 			GeneratedVatSampleRate = static_cast<int32>(SampleRateNumber);
 			bVatBakeCompleted = true;
@@ -6023,23 +6061,9 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorApplyCreateVatUnit(const FString&
 
 	if (!TargetUnitPath.IsEmpty())
 	{
-		TSharedPtr<FJsonObject> MergeStep = MassBattleUnitEditorMCP::AddExecutionStep(ExecutionSteps, TEXT("merge_unit_data"), TEXT("MCP_UnitPlanMergeUpdate -> MCP_UnitApplyPlan"), TEXT("running"), TEXT("Creating and applying merge plan for the target unit."));
-		const FString MergePlanResult = UMassBattleUnitMCPApi::MCP_UnitPlanMergeUpdate(TargetUnitPath, MassBattleUnitEditorMCP::ToJsonString(UnitPatch));
-		TSharedPtr<FJsonObject> MergePlanJson = MassBattleUnitEditorMCP::ParseObject(MergePlanResult);
-		if (!MergePlanJson.IsValid() || !MergePlanJson->GetBoolField(TEXT("success")))
-		{
-			MassBattleUnitEditorMCP::SetStepResult(MergeStep, MergePlanResult);
-			MergeStep->SetStringField(TEXT("status"), TEXT("failed"));
-			Root->SetBoolField(TEXT("success"), false);
-			Root->SetArrayField(TEXT("execution_steps"), ExecutionSteps);
-			return MassBattleUnitEditorMCP::ToJsonString(Root);
-		}
-
-		FString MergePlanId;
-		MergePlanJson->TryGetStringField(TEXT("plan_id"), MergePlanId);
-		const FString MergeApplyResult = UMassBattleUnitMCPApi::MCP_UnitApplyPlan(MergePlanId, bSaveAssets);
+		TSharedPtr<FJsonObject> MergeStep = MassBattleUnitEditorMCP::AddExecutionStep(ExecutionSteps, TEXT("merge_unit_data"), TEXT("MCP_UnitMergeUpdate"), TEXT("running"), TEXT("Writing fields to the target unit."));
+		const FString MergeApplyResult = UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(TargetUnitPath, MassBattleUnitEditorMCP::ToJsonString(UnitPatch), bSaveAssets);
 		TSharedPtr<FJsonObject> MergeResult = MakeShared<FJsonObject>();
-		MergeResult->SetObjectField(TEXT("merge_plan"), MergePlanJson);
 		TSharedPtr<FJsonObject> MergeApplyJson = MassBattleUnitEditorMCP::ParseObject(MergeApplyResult);
 		if (MergeApplyJson.IsValid())
 		{
@@ -6080,23 +6104,9 @@ FString UMassBattleUnitEditorMCPApi::MCP_EditorApplyCreateVatUnit(const FString&
 				}
 			}
 
-			TSharedPtr<FJsonObject> MergeStep = MassBattleUnitEditorMCP::AddExecutionStep(ExecutionSteps, TEXT("merge_unit_data"), TEXT("MCP_UnitPlanMergeUpdate -> MCP_UnitApplyPlan"), TEXT("running"), TEXT("Creating and applying merge plan for the planned unit."));
-			const FString MergePlanResult = UMassBattleUnitMCPApi::MCP_UnitPlanMergeUpdate(PlannedUnitPath, MassBattleUnitEditorMCP::ToJsonString(UnitPatch));
-			TSharedPtr<FJsonObject> MergePlanJson = MassBattleUnitEditorMCP::ParseObject(MergePlanResult);
-			if (!MergePlanJson.IsValid() || !MergePlanJson->GetBoolField(TEXT("success")))
-			{
-				MassBattleUnitEditorMCP::SetStepResult(MergeStep, MergePlanResult);
-				MergeStep->SetStringField(TEXT("status"), TEXT("failed"));
-				Root->SetBoolField(TEXT("success"), false);
-				Root->SetArrayField(TEXT("execution_steps"), ExecutionSteps);
-				return MassBattleUnitEditorMCP::ToJsonString(Root);
-			}
-
-			FString MergePlanId;
-			MergePlanJson->TryGetStringField(TEXT("plan_id"), MergePlanId);
-			const FString MergeApplyResult = UMassBattleUnitMCPApi::MCP_UnitApplyPlan(MergePlanId, bSaveAssets);
+			TSharedPtr<FJsonObject> MergeStep = MassBattleUnitEditorMCP::AddExecutionStep(ExecutionSteps, TEXT("merge_unit_data"), TEXT("MCP_UnitMergeUpdate"), TEXT("running"), TEXT("Writing fields to the planned unit."));
+			const FString MergeApplyResult = UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(PlannedUnitPath, MassBattleUnitEditorMCP::ToJsonString(UnitPatch), bSaveAssets);
 			TSharedPtr<FJsonObject> MergeResult = MakeShared<FJsonObject>();
-			MergeResult->SetObjectField(TEXT("merge_plan"), MergePlanJson);
 			TSharedPtr<FJsonObject> MergeApplyJson = MassBattleUnitEditorMCP::ParseObject(MergeApplyResult);
 			if (MergeApplyJson.IsValid())
 			{
