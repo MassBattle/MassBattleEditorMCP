@@ -2,7 +2,6 @@
 	"FileVersion": 3,
 	"Version": 120,
 	"VersionName": "1.20",
-	"EngineVersion": "5.8.0",
 	"FriendlyName": "MassBattleEditorMCP",
 	"Description": "MCP editor support for MassBattleFrame 1.20 on Unreal Engine 5.6, 5.7 and 5.8. Niagara MCP requires Unreal Engine 5.8 or later.",
 	"Category": "Editor",

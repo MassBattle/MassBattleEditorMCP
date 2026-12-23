@@ -13,6 +13,10 @@ public class MassBattleEditorMCP : ModuleRules
 		{
 			PrivateDependencyModuleNames.Add("RHI");
 		}
+		if (Target.Version.MinorVersion >= 9)
+		{
+			PrivateDependencyModuleNames.Add("CascadeRuntime"); // UE 5.9 moved UParticleSystem out of Engine
+		}
 		
 		
 		
