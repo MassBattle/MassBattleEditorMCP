@@ -2429,6 +2429,170 @@ static FString VerifyModel(const TArray<UMeshComponent*>& Parts, AActor* Output,
 	return Remaining.IsEmpty() ? FString() : TEXT("Extra rendered component: ") + Remaining[0]->GetName();
 }
 
+static void AttachWeaponNodesToSocket(UBlueprint* Visual)
+{
+	if (!Visual || !Visual->SimpleConstructionScript || !Visual->GeneratedClass) return;
+	USimpleConstructionScript* SCS = Visual->SimpleConstructionScript.Get();
+	USCS_Node* SkelNode = nullptr;
+	FName AttachBoneName = NAME_None;
+	static const FName BoneCandidates[] = { FName(TEXT("WeaponContainer")), FName(TEXT("Bip001-R-Hand")) };
+	for (USCS_Node* Node : SCS->GetAllNodes())
+	{
+		const auto* SkTmpl = Node ? Cast<USkeletalMeshComponent>(Node->ComponentTemplate) : nullptr;
+		const USkeletalMesh* SkMesh = SkTmpl ? SkTmpl->GetSkeletalMeshAsset() : nullptr;
+		if (!SkMesh) continue;
+		const FReferenceSkeleton& RefSkel = SkMesh->GetRefSkeleton();
+		for (const FName Candidate : BoneCandidates)
+		{
+			if (RefSkel.FindBoneIndex(Candidate) != INDEX_NONE)
+			{
+				SkelNode = Node;
+				AttachBoneName = Candidate;
+				break;
+			}
+		}
+		if (SkelNode) break;
+	}
+	if (!SkelNode || AttachBoneName.IsNone()) return;
+
+	// Collect weapon root nodes (Equipment_Actor / Weapon_Actor) not yet attached to SkelNode
+	TArray<USCS_Node*> WeaponNodes;
+	for (USCS_Node* Node : SCS->GetAllNodes())
+	{
+		if (!Node || Node == SkelNode || Node->AttachToName == AttachBoneName) continue;
+		const FString VarName = Node->GetVariableName().ToString();
+		if (VarName.Contains(TEXT("Equipment_Actor"), ESearchCase::IgnoreCase)
+			|| VarName.Contains(TEXT("Weapon_Actor"), ESearchCase::IgnoreCase))
+		{
+			if (!Node->IsChildOf(SkelNode) && !SkelNode->IsChildOf(Node))
+			{
+				WeaponNodes.Add(Node);
+			}
+		}
+	}
+	if (WeaponNodes.IsEmpty()) return;
+
+	// Spawn a transient preview to measure exact world transforms (RefPose vs Idle-Pose)
+	FPreviewScene TempScene{FPreviewScene::ConstructionValues()};
+	FActorSpawnParameters Spawn;
+	Spawn.ObjectFlags = RF_Transient;
+	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	AActor* Preview = TempScene.GetWorld()->SpawnActor<AActor>(Visual->GeneratedClass, FTransform::Identity, Spawn);
+	if (!Preview) return;
+
+	USkeletalMeshComponent* SkComp = nullptr;
+	for (USkeletalMeshComponent* C : TInlineComponentArray<USkeletalMeshComponent*>(Preview))
+	{
+		if (C && C->GetSkeletalMeshAsset() && C->GetSkeletalMeshAsset()->GetRefSkeleton().FindBoneIndex(AttachBoneName) != INDEX_NONE)
+		{
+			SkComp = C;
+			break;
+		}
+	}
+	if (!SkComp) return;
+
+	const FReferenceSkeleton& RefSkel = SkComp->GetSkeletalMeshAsset()->GetRefSkeleton();
+	const int32 BoneIdx = RefSkel.FindBoneIndex(AttachBoneName);
+	FTransform BoneRefCS = FTransform::Identity;
+	for (int32 Cur = BoneIdx; Cur != INDEX_NONE; Cur = RefSkel.GetParentIndex(Cur))
+	{
+		BoneRefCS = BoneRefCS * RefSkel.GetRefBonePose()[Cur];
+	}
+	const FTransform BoneRefWorld = BoneRefCS * SkComp->GetComponentTransform();
+	SkComp->RefreshBoneTransforms();
+	const FTransform BoneCurWorld = SkComp->GetSocketTransform(AttachBoneName, RTS_World);
+
+	bool bModified = false;
+	for (USCS_Node* WeaponNode : WeaponNodes)
+	{
+		const FString VarName = WeaponNode->GetVariableName().ToString();
+		USceneComponent* PreviewComp = nullptr;
+		for (USceneComponent* C : TInlineComponentArray<USceneComponent*>(Preview))
+		{
+			if (C && C->GetName().StartsWith(VarName))
+			{
+				PreviewComp = C;
+				break;
+			}
+		}
+		auto* WeaponTmpl = Cast<USceneComponent>(WeaponNode->ComponentTemplate);
+		if (!PreviewComp || !WeaponTmpl) continue;
+
+		const FTransform WWorld = PreviewComp->GetComponentTransform();
+		const double DistRef = FVector::Dist(WWorld.GetLocation(), BoneRefWorld.GetLocation());
+		const double DistCur = FVector::Dist(WWorld.GetLocation(), BoneCurWorld.GetLocation());
+		const FTransform& BasisBone = (DistRef <= DistCur) ? BoneRefWorld : BoneCurWorld;
+		const FTransform RelToSocket = WWorld.GetRelativeTransform(BasisBone);
+
+		if (USCS_Node* OldParent = SCS->FindParentNode(WeaponNode))
+		{
+			OldParent->RemoveChildNode(WeaponNode, false);
+		}
+		else
+		{
+			SCS->RemoveNode(WeaponNode, false);
+		}
+		SkelNode->AddChildNode(WeaponNode);
+		WeaponNode->AttachToName = AttachBoneName;
+		WeaponTmpl->SetRelativeTransform(RelToSocket);
+		bModified = true;
+	}
+	if (bModified)
+	{
+		Visual->Modify();
+		FKismetEditorUtilities::CompileBlueprint(Visual);
+	}
+}
+
+static void SyncSourceMuzzleFromScene(AMassBattleUnitSource* Source, UBlueprint* Visual)
+{
+	if (!Source || !Source->Muzzle || !Visual || !Visual->GeneratedClass || FindSingleTurret(*Source->UnitData)) return;
+	FPreviewScene TempScene{FPreviewScene::ConstructionValues()};
+	FActorSpawnParameters Spawn;
+	Spawn.ObjectFlags = RF_Transient;
+	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	AActor* Preview = TempScene.GetWorld()->SpawnActor<AActor>(Visual->GeneratedClass, FTransform::Identity, Spawn);
+	if (!Preview) return;
+
+	FTransform MuzzleWorld;
+	bool bFound = false;
+	for (USceneComponent* C : TInlineComponentArray<USceneComponent*>(Preview))
+	{
+		if (!C) continue;
+		const FString Name = C->GetName();
+		if (Name.StartsWith(TEXT("FX_Muzzle")) || Name.StartsWith(TEXT("Muzzle")))
+		{
+			MuzzleWorld = C->GetComponentTransform();
+			bFound = true;
+			if (Name.StartsWith(TEXT("FX_Muzzle"))) break;
+		}
+	}
+	if (!bFound)
+	{
+		for (USkeletalMeshComponent* Sk : TInlineComponentArray<USkeletalMeshComponent*>(Preview))
+		{
+			if (!Sk) continue;
+			for (const FName Sock : { FName(TEXT("FX_Muzzle")), FName(TEXT("Muzzle")) })
+			{
+				if (Sk->DoesSocketExist(Sock))
+				{
+					MuzzleWorld = Sk->GetSocketTransform(Sock, RTS_World);
+					bFound = true;
+					break;
+				}
+			}
+			if (bFound) break;
+		}
+	}
+	if (bFound)
+	{
+		Source->Modify();
+		if (Source->TurretPivot) Source->TurretPivot->SetRelativeTransform(FTransform::Identity);
+		if (Source->BarrelPivot) Source->BarrelPivot->SetRelativeTransform(FTransform::Identity);
+		Source->Muzzle->SetRelativeTransform(FTransform(MuzzleWorld.GetRotation(), MuzzleWorld.GetLocation(), FVector::OneVector));
+	}
+}
+
 static FString ExportSceneModel(AMassBattleUnitSource* Source, TArray<UObject*>& Assets, TSet<FString>* Changes)
 {
 	FPreviewScene Scene{FPreviewScene::ConstructionValues()};
@@ -2472,6 +2636,8 @@ static FString ExportSceneModel(AMassBattleUnitSource* Source, TArray<UObject*>&
 	}
 	const FString Error = VerifyModel(Parts, Scene.GetWorld()->SpawnActor<AActor>(VisualClass, FTransform::Identity, Spawn));
 	if (!Error.IsEmpty()) return Error;
+	AttachWeaponNodesToSocket(Visual);
+	SyncSourceMuzzleFromScene(Source, Visual);
 	Assets.AddUnique(Visual);
 	auto& Unit = *Source->UnitData;
 	Unit.Modify();
