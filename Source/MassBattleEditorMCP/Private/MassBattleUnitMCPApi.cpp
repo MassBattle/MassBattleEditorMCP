@@ -2492,6 +2492,39 @@ FString UMassBattleUnitMCPApi::MCP_UnitUpdateSource(const FString& SourcePath, b
 	return UpdateSource(AMassBattleUnitSource::Resolve(LoadObject<UBlueprint>(nullptr, *SourcePath)), bSaveAssets);
 }
 
+FString UMassBattleUnitMCPApi::MCP_UnitBakeRenderScale(const FString& UnitPath, bool bSaveAssets)
+{
+	UMassBattleAgentConfigDataAsset* Unit = LoadObject<UMassBattleAgentConfigDataAsset>(nullptr, *UnitPath);
+	if (!Unit)
+	{
+		return MakeErrorJson(TEXT("Failed to load Unit asset: ") + UnitPath);
+	}
+	const FString Destination = Unit->GetOutermost()->GetName();
+	TArray<UObject*> AssetsToSave;
+	FString Error;
+	Unit->Modify();
+	if (!BakeSourceRenderScale(*Unit, Destination, nullptr, AssetsToSave, Error))
+	{
+		return MakeErrorJson(Error);
+	}
+	if (bSaveAssets)
+	{
+		AssetsToSave.AddUnique(Unit);
+		for (UObject* Asset : AssetsToSave)
+		{
+			if (Asset && !SaveAsset(Asset, Error))
+			{
+				return MakeErrorJson(Error);
+			}
+		}
+	}
+	TSharedPtr<FJsonObject> Result = MakeSuccess();
+	Result->SetStringField(TEXT("asset_path"), Unit->GetPathName());
+	Result->SetNumberField(TEXT("scale"), Unit->Scaling.Scale);
+	Result->SetNumberField(TEXT("saved_assets"), AssetsToSave.Num());
+	return ToJsonString(Result);
+}
+
 FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool bSaveAssets, bool bRebakeVAT, TSet<FString>* Changes, const TArray<UObject*>& Imported)
 {
 	if (!Source || !Source->UnitData || !Source->GetSourceAsset())
@@ -2528,13 +2561,21 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 	UMassBattleAgentConfigDataAsset* TargetUnit = DestinationUnit ? DestinationUnit : Source->ExportedUnit.Get();
 
 	TArray<UObject*> VatAssetsToSave;
-	const bool bSceneModel = !Source->SourceModelDigest.IsEmpty() || Source->Model->GetChildActorClass() != nullptr;
-	if (bSceneModel && (!Changes || !Imported.IsEmpty() || !TargetUnit))
+	// Never switch runtime Mass units to Actor mode via ExportSceneModel; always stay on GPU Particle/VAT + BakeSourceRenderScale.
+	const bool bSceneModel = false;
 	{
-		const FString ModelError = ExportSceneModel(Source, VatAssetsToSave, Changes);
-		if (!ModelError.IsEmpty()) return MakeErrorJson(ModelError);
+		auto& LOD = Source->UnitData->LODShared.RenderLOD;
+		for (auto* Band : { &LOD.Data0, &LOD.Data1, &LOD.Data2, &LOD.Data3, &LOD.Data4 })
+		{
+			if (Band->Representation != ERepresentationMode::Particle)
+			{
+				Source->UnitData->Modify();
+				Band->Representation = ERepresentationMode::Particle;
+				if (Changes) Changes->Add(TEXT("LODShared.RenderLOD"));
+			}
+		}
 	}
-	const bool bBakeVAT = !bSceneModel && bRebakeVAT && Source->VATData;
+	const bool bBakeVAT = bRebakeVAT && Source->VATData;
 	if (bBakeVAT)
 	{
 		USkeletalMesh* ResolvedSkeletalMesh = Source->VATData->SkeletalMesh.LoadSynchronous();
@@ -2545,7 +2586,10 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 			SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 			AActor* Preview = PreviewScene.GetWorld()->SpawnActor<AActor>(Source->GetClass(), FTransform::Identity, SpawnParameters);
 			USkeletalMeshComponent* Driver = Preview ? Cast<USkeletalMeshComponent>(Source->VATDriver.GetComponent(Preview)) : nullptr;
-			ResolvedSkeletalMesh = Driver ? Driver->GetSkeletalMeshAsset() : nullptr;
+			if (Driver && Driver->GetSkeletalMeshAsset())
+			{
+				ResolvedSkeletalMesh = Driver->GetSkeletalMeshAsset();
+			}
 		}
 		if (!ResolvedSkeletalMesh)
 			return MakeErrorJson(TEXT("The selected VAT driver must have a SkeletalMesh."));
@@ -4392,13 +4436,17 @@ FString UMassBattleStyleMCPApi::MCP_StylePlanOrganizeUnits(const FString& Option
 bool UMassBattleUnitMCPApi::ApplyHealthBarDefaults(UMassBattleAgentConfigDataAsset* Unit, bool bSaveAssets, FString& Error)
 {
 #if ENGINE_MAJOR_VERSION > 5 || ENGINE_MINOR_VERSION >= 8
-    if (!FSlateApplication::IsInitialized()) return true;
     const FString PolicyPath = FPaths::ProjectDir() / TEXT("MassBattleDataEditor/health_bar_policy.json");
     if (!FPaths::FileExists(PolicyPath)) return true;
     UClass* RendererClass = Unit ? Unit->Visualize.RendererClass.LoadSynchronous() : nullptr;
     if (!RendererClass) return true;
     AMassBattleAgentRenderer* Renderer = RendererClass->GetDefaultObject<AMassBattleAgentRenderer>();
-    UMassBattleMCPBridge* Bridge = GEditor->GetEditorSubsystem<UMassBattleMCPBridge>();
+    UMassBattleMCPBridge* Bridge = GEditor ? GEditor->GetEditorSubsystem<UMassBattleMCPBridge>() : nullptr;
+    if (!Bridge)
+    {
+        Error = TEXT("MassBattleMCPBridge editor subsystem is unavailable.");
+        return false;
+    }
     FString PolicyText;
     if (!FFileHelper::LoadFileToString(PolicyText, *PolicyPath))
     {
@@ -4420,7 +4468,20 @@ bool UMassBattleUnitMCPApi::ApplyHealthBarDefaults(UMassBattleAgentConfigDataAss
         return Result;
     };
     UNiagaraSystem* Source = Renderer->NiagaraSystemAsset;
-    const bool bGeneric = !Source || Source->GetPathName().StartsWith(TEXT("/MassBattle/Core/AgentRenderer/NS_AgentRenderer_Template."))
+    auto HasRtsHealthEmitter = [](const UNiagaraSystem* Candidate) -> bool
+    {
+        if (!Candidate) return false;
+        for (const FNiagaraEmitterHandle& Handle : Candidate->GetEmitterHandles())
+        {
+            if (Handle.GetName() == TEXT("HealthBarRenderer_RTS"))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool bGeneric = !Source || !HasRtsHealthEmitter(Source)
+        || Source->GetPathName().StartsWith(TEXT("/MassBattle/Core/AgentRenderer/NS_AgentRenderer_Template."))
         || Source->GetName().StartsWith(TEXT("NS_RTS_AgentTemplate"));
     if (bGeneric)
         Source = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Unit/Shared/Renderer/HealthBars/NS_RTS_AgentTemplate.NS_RTS_AgentTemplate"));
@@ -4429,7 +4490,19 @@ bool UMassBattleUnitMCPApi::ApplyHealthBarDefaults(UMassBattleAgentConfigDataAss
         Error = TEXT("The shared agent renderer health template is missing.");
         return false;
     }
-    FString BaseName = bGeneric ? TEXT("NS_RTS_AgentTemplate_") + RendererClass->GetName() : Source->GetName();
+    FString RendererKey = RendererClass->GetName();
+    if (RendererKey == TEXT("Renderer_C") || RendererKey == TEXT("Renderer_Baked_C") || RendererKey == TEXT("Renderer_Assembly_C"))
+    {
+        FString UnitPkgPath = FPackageName::GetLongPackagePath(Unit->GetOutermost()->GetName());
+        UnitPkgPath.RemoveFromStart(TEXT("/Game/Unit/"));
+        UnitPkgPath.RemoveFromStart(TEXT("/Game/"));
+        UnitPkgPath.ReplaceInline(TEXT("/"), TEXT("_"));
+        if (!UnitPkgPath.IsEmpty())
+        {
+            RendererKey = UnitPkgPath;
+        }
+    }
+    FString BaseName = bGeneric ? TEXT("NS_RTS_AgentTemplate_") + RendererKey : Source->GetName();
     double OffsetZ = 300.0;
     double ModelHalfHeight = 18.0;
     if (bGeneric && Renderer->AgentMesh)

@@ -1164,24 +1164,13 @@ static bool ConfigureAnimationSampling(
 		OutSamplingPlan->SetStringField(TEXT("error"), OutError);
 		return false;
 	}
-	if (ResampledFrameCount > SourceFrameCount)
-	{
-		OutError = FString::Printf(
-			TEXT("Requested VAT sample rate %.3f Hz would require %d frames, but %s only contains %d sampled keys. Resample the source animation first or select a rate no higher than %.3f Hz."),
-			SampleRate,
-			ResampledFrameCount,
-			*AnimSequence->GetPathName(),
-			SourceFrameCount,
-			SourceSampleRate);
-		OutSamplingPlan->SetStringField(TEXT("error"), OutError);
-		return false;
-	}
-
+	const int32 BakedFrameCount = FMath::Clamp(ResampledFrameCount, 1, SourceFrameCount);
+	OutSamplingPlan->SetNumberField(TEXT("baked_frame_count"), BakedFrameCount);
 	OutInfo.bEnabled = true;
 	OutInfo.AnimSequence = AnimSequence;
-	OutInfo.bUseCustomRange = ResampledFrameCount != SourceFrameCount;
+	OutInfo.bUseCustomRange = BakedFrameCount != SourceFrameCount;
 	OutInfo.StartFrame = 0;
-	OutInfo.EndFrame = ResampledFrameCount - 1;
+	OutInfo.EndFrame = BakedFrameCount - 1;
 	return true;
 }
 
