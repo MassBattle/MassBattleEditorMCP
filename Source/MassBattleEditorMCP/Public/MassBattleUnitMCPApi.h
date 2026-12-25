@@ -116,9 +116,6 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitUpdateSource(const FString& SourcePath, bool bSaveAssets);
 
-	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
-	static FString MCP_UnitBakeRenderScale(const FString& UnitPath, bool bSaveAssets);
-
 	/** Move a unit asset into a dated trash folder after reporting referencers. */
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitDeleteSoft(const FString& UnitPath, const FString& OptionsJson);

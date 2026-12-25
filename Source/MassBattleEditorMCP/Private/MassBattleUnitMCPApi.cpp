@@ -2492,39 +2492,6 @@ FString UMassBattleUnitMCPApi::MCP_UnitUpdateSource(const FString& SourcePath, b
 	return UpdateSource(AMassBattleUnitSource::Resolve(LoadObject<UBlueprint>(nullptr, *SourcePath)), bSaveAssets);
 }
 
-FString UMassBattleUnitMCPApi::MCP_UnitBakeRenderScale(const FString& UnitPath, bool bSaveAssets)
-{
-	UMassBattleAgentConfigDataAsset* Unit = LoadObject<UMassBattleAgentConfigDataAsset>(nullptr, *UnitPath);
-	if (!Unit)
-	{
-		return MakeErrorJson(TEXT("Failed to load Unit asset: ") + UnitPath);
-	}
-	const FString Destination = Unit->GetOutermost()->GetName();
-	TArray<UObject*> AssetsToSave;
-	FString Error;
-	Unit->Modify();
-	if (!BakeSourceRenderScale(*Unit, Destination, nullptr, AssetsToSave, Error))
-	{
-		return MakeErrorJson(Error);
-	}
-	if (bSaveAssets)
-	{
-		AssetsToSave.AddUnique(Unit);
-		for (UObject* Asset : AssetsToSave)
-		{
-			if (Asset && !SaveAsset(Asset, Error))
-			{
-				return MakeErrorJson(Error);
-			}
-		}
-	}
-	TSharedPtr<FJsonObject> Result = MakeSuccess();
-	Result->SetStringField(TEXT("asset_path"), Unit->GetPathName());
-	Result->SetNumberField(TEXT("scale"), Unit->Scaling.Scale);
-	Result->SetNumberField(TEXT("saved_assets"), AssetsToSave.Num());
-	return ToJsonString(Result);
-}
-
 FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool bSaveAssets, bool bRebakeVAT, TSet<FString>* Changes, const TArray<UObject*>& Imported)
 {
 	if (!Source || !Source->UnitData || !Source->GetSourceAsset())
@@ -2561,21 +2528,13 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 	UMassBattleAgentConfigDataAsset* TargetUnit = DestinationUnit ? DestinationUnit : Source->ExportedUnit.Get();
 
 	TArray<UObject*> VatAssetsToSave;
-	// Never switch runtime Mass units to Actor mode via ExportSceneModel; always stay on GPU Particle/VAT + BakeSourceRenderScale.
-	const bool bSceneModel = false;
+	const bool bSceneModel = !Source->SourceModelDigest.IsEmpty() || Source->Model->GetChildActorClass() != nullptr;
+	if (bSceneModel && (!Changes || !Imported.IsEmpty() || !TargetUnit))
 	{
-		auto& LOD = Source->UnitData->LODShared.RenderLOD;
-		for (auto* Band : { &LOD.Data0, &LOD.Data1, &LOD.Data2, &LOD.Data3, &LOD.Data4 })
-		{
-			if (Band->Representation != ERepresentationMode::Particle)
-			{
-				Source->UnitData->Modify();
-				Band->Representation = ERepresentationMode::Particle;
-				if (Changes) Changes->Add(TEXT("LODShared.RenderLOD"));
-			}
-		}
+		const FString ModelError = ExportSceneModel(Source, VatAssetsToSave, Changes);
+		if (!ModelError.IsEmpty()) return MakeErrorJson(ModelError);
 	}
-	const bool bBakeVAT = bRebakeVAT && Source->VATData;
+	const bool bBakeVAT = !bSceneModel && bRebakeVAT && Source->VATData;
 	if (bBakeVAT)
 	{
 		USkeletalMesh* ResolvedSkeletalMesh = Source->VATData->SkeletalMesh.LoadSynchronous();
@@ -4468,6 +4427,11 @@ bool UMassBattleUnitMCPApi::ApplyHealthBarDefaults(UMassBattleAgentConfigDataAss
         return Result;
     };
     UNiagaraSystem* Source = Renderer->NiagaraSystemAsset;
+    if (Source && Source->GetName().Contains(TEXT("NS_Assembly")))
+    {
+        // Composite multi-part Niagara systems have per-part emitters (P0..Pn); never replace with single-emitter NS_RTS_AgentTemplate.
+        return true;
+    }
     auto HasRtsHealthEmitter = [](const UNiagaraSystem* Candidate) -> bool
     {
         if (!Candidate) return false;
