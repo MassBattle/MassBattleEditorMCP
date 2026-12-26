@@ -68,7 +68,7 @@ public class MassBattleEditorMCP : ModuleRules
 				"AnimationBlueprintLibrary",
 				"MaterialEditor",
 				"StructUtils",
-				"InterchangeEngine", "InterchangeCore", "InterchangeNodes", "InterchangePipelines",
+				"InterchangeEngine", "InterchangeCore", "InterchangeNodes", "InterchangePipelines", "GLTFCore",
 				"AssetTools",
 				"AssetRegistry",
 				"MeshUtilities",

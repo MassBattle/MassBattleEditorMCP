@@ -18,123 +18,104 @@ static T* Output(const FString& Folder,const FString& Name,TArray<UObject*>& Sav
     return Asset;
 }
 
-static bool ReadNames(const FString& Filename,TArray<FString>& Names)
+// ModelSpace owns the source-to-unit rotation. Accumulate it into the VAT mesh once.
+static TArray<FMassBattleScenePart> PartsFromSource(USimpleConstructionScript& Script)
 {
-    TUniquePtr<FArchive> File(IFileManager::Get().CreateFileReader(*Filename));
-    if(!File || File->TotalSize()<20) return false;
-    uint32 Header[5];File->Serialize(Header,sizeof(Header));
-    if(Header[0]!=0x46546c67 || Header[4]!=0x4e4f534a || Header[3]>File->TotalSize()-20 || Header[3]>64*1024*1024) return false;
-    TArray<ANSICHAR> Text;Text.SetNumZeroed(Header[3]+1);
-    File->Serialize(Text.GetData(),Header[3]);
-    TSharedPtr<FJsonObject> Doc=ParseObject(UTF8_TO_TCHAR(Text.GetData()));
-    if(!Doc)return false;
-    const TArray<TSharedPtr<FJsonValue>>* List=nullptr;
-    if(Doc->TryGetArrayField(TEXT("animations"),List))
-        for(auto& Item:*List) Names.Add(Item->AsObject()->GetStringField(TEXT("name")));
-    return true;
+	TArray<FMassBattleScenePart> Parts;
+	auto Visit = [&](auto&& Self, USCS_Node* Node, FTransform Parent, int32 ParentPart, FName Bone) -> void
+	{
+		auto* Component = CastChecked<USceneComponent>(Node->ComponentTemplate);
+		const FTransform Local = Component->GetRelativeTransform() * Parent;
+		if (auto* Mesh = Cast<UMeshComponent>(Component))
+		{
+			auto& Part = Parts.AddDefaulted_GetRef();
+			Part.Component = Mesh;
+			Part.Local = Local;
+			Part.ParentPart = ParentPart;
+			Part.ParentBone = Bone;
+		}
+		const int32 Index = Parts.Num() - 1;
+		for (auto* Child : Node->GetChildNodes())
+		{
+			if (Child->AttachToName.IsNone()) Self(Self, Child, Local, ParentPart, Bone);
+			else Self(Self, Child, FTransform::Identity, Index, Child->AttachToName);
+		}
+	};
+	Visit(Visit, Script.FindSCSNode(TEXT("ModelSpace")), FTransform::Identity, INDEX_NONE, NAME_None);
+	return Parts;
 }
 
-static bool Sync(UMassBattleATTDataAsset* Data,TArray<FMassBattleScenePart>& Parts,
-    FFoundAnimSequences& Found,TArray<FString>& Selected,FString& Error)
+// Interchange stores the source animation index at the end of each track UID.
+// The same clip has different asset names on different skeletons.
+static FFoundAnimSequences Sync(UMassBattleATTDataAsset* Data, TArray<FMassBattleScenePart>& Parts)
 {
-    TSet<FString> Folders;
-    TArray<USkeleton*> Skeletons;
-    Data->AnimSequences.Reset();
-    Data->SkeletalMesh.Reset();
-    for(auto& P:Parts)
-    {
-        auto* C=Cast<USkeletalMeshComponent>(P.Component);
-        USkeletalMesh* SK=C?C->GetSkeletalMeshAsset():nullptr;
-        Skeletons.Add(SK?SK->GetSkeleton():nullptr);
-        if(SK)
-        {
-            if(Data->SkeletalMesh.IsNull())Data->SkeletalMesh=SK;
-            Folders.Add(FPackageName::GetLongPackagePath(SK->GetOutermost()->GetName()));
-        }
-    }
-    if(Folders.IsEmpty())return true;
-    TArray<FString> Names;
-    TArray<TMap<int32,UAnimSequence*>> Streams;Streams.SetNum(Parts.Num());
-    auto& Registry=FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
-    for(const FString& Folder:Folders)
-    {
-        TArray<FAssetData> Assets;
-        Registry.GetAssetsByPath(FName(*Folder),Assets,false);
-        for(const FAssetData& AD:Assets)
-        {
-            if(AD.AssetClassPath!=UAnimSequence::StaticClass()->GetClassPathName())continue;
-            UAnimSequence* Seq=Cast<UAnimSequence>(AD.GetAsset());
-            if(!Seq || !Skeletons.Contains(Seq->GetSkeleton()))continue;
-            UAssetImportData* Import=Seq->AssetImportData;
-            auto* Property=Import?FindFProperty<FStrProperty>(Import->GetClass(),TEXT("NodeUniqueID")):nullptr;
-            if(!Property)continue;
-            FString UID=Property->GetPropertyValue_InContainer(Import),Prefix,Index;
-            if(!UID.Split(TEXT("_"),&Prefix,&Index,ESearchCase::CaseSensitive,ESearchDir::FromEnd) || !Index.IsNumeric())continue;
-            if(Names.IsEmpty() && !ReadNames(Import->GetFirstFilename(),Names))
-            {Error=TEXT("Cannot read source GLB animation names: ")+Import->GetFirstFilename();return false;}
-            const int32 ID=FCString::Atoi(*Index);
-            if(!Names.IsValidIndex(ID)){Error=TEXT("Unknown GLB animation index: ")+UID;return false;}
-            for(int32 I=0; I<Parts.Num(); ++I)if(Skeletons[I]==Seq->GetSkeleton())Streams[I].Add(ID,Seq);
-        }
-    }
-    const FString Shield=TEXT("RTS_ShieldCrew_");
-    const bool ShieldOnly=Names.ContainsByPredicate([&](const FString& N){return N.StartsWith(Shield);});
-    TArray<int32> Order;
-    for(int32 ID=0;ID<Names.Num();++ID)
-    {
-        if(ShieldOnly && !Names[ID].StartsWith(Shield))continue;
-        Order.Add(ID);
-    }
-    // Put the canonical idle at index zero even for consumers with no bucket selected.
-    auto Priority=[&](int32 ID)
-    {
-        FString N=Names[ID];N.RemoveFromStart(Shield);
-        return N==TEXT("Idle") || N==TEXT("Stand") || N==TEXT("Propeller_Idle_Visual") ? 0 : 1;
-    };
-    Order.StableSort([&](int32 A,int32 B){return Priority(A)<Priority(B);});
-    for(int32 ID:Order)
-    {
-        UAnimSequence* Representative=nullptr;
-        bool Complete=true;
-        for(int32 I=0;I<Parts.Num();++I)
-        {
-            UAnimSequence* Seq=Streams[I].FindRef(ID);
-            if(Seq && !Representative) Representative=Seq;
-            if(ShieldOnly && Skeletons[I] && Skeletons[I]->GetReferenceSkeleton().GetBoneName(0).ToString().StartsWith(TEXT("Crew")) && !Seq) Complete=false;
-        }
-        if(!Complete || !Representative)continue;
-        for(int32 I=0;I<Parts.Num();++I)Parts[I].Clips.Add(Streams[I].FindRef(ID));
-        FMassBattleATTAnimSequenceInfo Info;
-        Info.bEnabled=true;Info.AnimSequence=Representative;
-        Data->AnimSequences.Add(Info);
-        Selected.Add(Names[ID]);
-        FString N=Names[ID];N.RemoveFromStart(Shield);
-        auto* Bucket=&Found.Other;
-        if(N.Contains(TEXT("Idle")) || N.StartsWith(TEXT("Stand")))Bucket=&Found.Idle;
-        else if(N.Contains(TEXT("Push_Loop")) || N.Contains(TEXT("Walk")) || N.Contains(TEXT("Move")) || N.Contains(TEXT("Carry_Loop")) || N.Contains(TEXT("Propeller_Loop")))Bucket=&Found.Move;
-        else if(N.Contains(TEXT("Attack")) || N.StartsWith(TEXT("Fire")))Bucket=&Found.Attack;
-        else if(N.Contains(TEXT("Death")))Bucket=&Found.Death;
-        else if(N.Contains(TEXT("Hit")))Bucket=&Found.Hit;
-        else if(N.Contains(TEXT("Fall")))Bucket=&Found.Fall;
-        else if(N.Contains(TEXT("Appear")))Bucket=&Found.Appear;
-        Bucket->Add(Representative);
-    }
-    if(ShieldOnly && (Found.Idle.IsEmpty()||Found.Move.IsEmpty()||Found.Attack.IsEmpty()))
-    { Error=TEXT("Missing synchronized ShieldCrew idle/move/attack");return false; }
-    if(Selected.Num()>40){Error=TEXT("Animation index texture has only 40 entries");return false;}
-    if(Found.Idle.IsEmpty() && !Data->AnimSequences.IsEmpty())Found.Idle.Add(Data->AnimSequences[0].AnimSequence);
-    return true;
+	TArray<USkeleton*> Skeletons;
+	TSet<FName> Folders;
+	for (const auto& Part : Parts)
+	{
+		auto* Skin = Cast<USkeletalMeshComponent>(Part.Component);
+		auto* Mesh = Skin ? Skin->GetSkeletalMeshAsset() : nullptr;
+		Skeletons.Add(Mesh ? Mesh->GetSkeleton() : nullptr);
+		if (!Mesh) continue;
+		if (Folders.IsEmpty()) Data->SkeletalMesh = Mesh;
+		Folders.Add(FName(FPackageName::GetLongPackagePath(Mesh->GetOutermost()->GetName())));
+	}
+	TMap<int32, TMap<USkeleton*, UAnimSequence*>> Clips;
+	for (FName Folder : Folders)
+	{
+		TArray<FAssetData> Assets;
+		GetAssetRegistry().GetAssetsByPath(Folder, Assets);
+		for (const FAssetData& Asset : Assets)
+		{
+			if (Asset.AssetClassPath != UAnimSequence::StaticClass()->GetClassPathName()) continue;
+			auto* Sequence = CastChecked<UAnimSequence>(Asset.GetAsset());
+			if (!Skeletons.Contains(Sequence->GetSkeleton())) continue;
+			const auto* Import = CastChecked<UInterchangeAssetImportData>(Sequence->AssetImportData);
+			FString Prefix, Index;
+			Import->NodeUniqueID.Split(TEXT("_"), &Prefix, &Index, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+			Clips.FindOrAdd(FCString::Atoi(*Index)).Add(Sequence->GetSkeleton(), Sequence);
+		}
+	}
+
+	FFoundAnimSequences Found;
+	Data->AnimSequences.Reset();
+	Clips.KeySort([](int32 A, int32 B) { return A < B; });
+	for (auto& Pair : Clips)
+	{
+		const auto& Tracks = Pair.Value;
+		UAnimSequence* Sequence = nullptr;
+		for (int32 I = 0; I < Parts.Num(); ++I)
+		{
+			auto* Track = Tracks.FindRef(Skeletons[I]);
+			Parts[I].Clips.Add(Track);
+			if (!Sequence) Sequence = Track;
+		}
+		const auto* Import = CastChecked<UInterchangeAssetImportData>(Sequence->AssetImportData);
+		const FString Name = Import->GetStoredNode(Import->NodeUniqueID)->GetDisplayLabel();
+		auto* Bucket = &Found.Other;
+		if (Name.StartsWith(TEXT("Idle"))) Bucket = &Found.Idle;
+		else if (Name.StartsWith(TEXT("Move")) || Name.StartsWith(TEXT("Push_Loop")) || Name.StartsWith(TEXT("Carry_Loop"))) Bucket = &Found.Move;
+		else if (Name.StartsWith(TEXT("Attack")) || Name.StartsWith(TEXT("RTS_Fire"))) Bucket = &Found.Attack;
+		else if (Name.Contains(TEXT("Death"))) Bucket = &Found.Death;
+		else if (Name.Contains(TEXT("Hit"))) Bucket = &Found.Hit;
+		else if (Name.Contains(TEXT("Fall"))) Bucket = &Found.Fall;
+		else if (Name.Contains(TEXT("Appear"))) Bucket = &Found.Appear;
+		Bucket->Add(Sequence);
+		auto& Entry = Data->AnimSequences.AddDefaulted_GetRef();
+		Entry.bEnabled = true;
+		Entry.AnimSequence = Sequence;
+	}
+	return Found;
 }
 
-static void Surface(UMaterialInstanceConstant* MI,UMaterialInterface* Original,UMassBattleATTDataAsset* VAT,UTexture2D* Anim,bool Animated)
+static void Surface(UMaterialInstanceConstant* MI,UMaterialInterface* Original,UMassBattleATTDataAsset* VAT,UTexture2D* Anim)
 {
     UMaterialEditingLibrary::ClearAllMaterialInstanceParameters(MI);
-    UMaterialInstance* Src=Cast<UMaterialInstance>(Original);
     auto Texture=[&](FName Key)->UTexture*
     {
         UTexture* T=nullptr;
-        if(Src && Src->GetTextureParameterValue(FMaterialParameterInfo(Key),T) && T && T->GetPathName().StartsWith(TEXT("/Game/UnitSource/")))return T;
-        return nullptr;
+        Original->GetTextureParameterValue(FMaterialParameterInfo(Key),T);
+        return T;
     };
     UTexture* Color=Texture(TEXT("BaseColorTexture"));
     UTexture* Normal=Texture(TEXT("NormalTexture"));
@@ -147,7 +128,7 @@ static void Surface(UMaterialInstanceConstant* MI,UMaterialInterface* Original,U
         auto Param=[Assoc](FName N){return FMaterialParameterInfo(N,Assoc,Assoc==EMaterialParameterAssociation::LayerParameter?0:INDEX_NONE);};
         auto Switch=[&](FName N,bool V){MI->SetStaticSwitchParameterValueEditorOnly(Param(N),V);};
         UMassBattleATTBakeLibrary::UpdateMaterialInstanceFromDataAsset(VAT,MI,Assoc);
-        Switch(TEXT("UseVAT"),Animated);Switch(TEXT("BoneMode"),true);Switch(TEXT("LegacyAnimData"),false);
+        Switch(TEXT("UseVAT"),true);Switch(TEXT("BoneMode"),true);Switch(TEXT("LegacyAnimData"),false);
         Switch(TEXT("UseColorTex"),Color!=nullptr);Switch(TEXT("UseNormalTex"),Normal!=nullptr);
         Switch(TEXT("UseARMTex"),ARM!=nullptr);Switch(TEXT("UseAOTex"),AO && AO!=ARM);
         Switch(TEXT("UseTeamColorTint"),false);

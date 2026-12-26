@@ -170,87 +170,36 @@ bool FMassBattleSourceRenderScaleTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Size export preserves unrelated stats"), Output->StyleType.Index, OutputStyle);
 	return !HasAnyErrors();
 }
-#endif
-#if WITH_DEV_AUTOMATION_TESTS
-#include "Components/SkeletalMeshComponent.h"
-#include "Rendering/MassBattleSceneModel.h"
-#include "Components/ChildActorComponent.h"
-#include "Components/StaticMeshComponent.h"
-#include "Engine/SCS_Node.h"
-#include "Engine/SkeletalMesh.h"
-#include "EditorFramework/AssetImportData.h"
-#include "Kismet2/BlueprintEditorUtils.h"
-#include "PreviewScene.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMassBattleSceneImportTest, "MassBattle.MCP.SceneImport",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
 bool FMassBattleSceneImportTest::RunTest(const FString&)
 {
-	const FString Path = TEXT("/Game/UnitSource/Common/VehicleFactory/AntiTankGun/EarlyAntiTankGun/BP_Source.BP_Source");
-	UBlueprint* BP = LoadObject<UBlueprint>(nullptr, *Path);
-	auto* Source = BP ? AMassBattleUnitSource::Resolve(BP) : nullptr;
-	if (!Source || !Source->Model->GetChildActorClass()) return false;
-	UClass* Expected = Source->Model->GetChildActorClass();
-	FPreviewScene Preview{FPreviewScene::ConstructionValues()};
-	auto* Actor = Preview.GetWorld()->SpawnActor<AActor>(Expected, FTransform::Identity);
-	if (!Actor) return false;
-	TInlineComponentArray<USkeletalMeshComponent*> Parts(Actor);
-	if (Parts.IsEmpty()) return false;
-	auto* Import = Parts[0]->GetSkeletalMeshAsset()->GetAssetImportData();
-	if (!Import || !FPaths::FileExists(Import->GetFirstFilename()))
-	{
-		AddError(TEXT("Missing original GLB for the scene test."));
-		return false;
-	}
-	const FString Request = FString::Printf(TEXT("{\"source_glb\":\"%s\"}"), *Import->GetFirstFilename().ReplaceCharWithEscapedChar());
-	auto Submit = [&]()
-	{
-		const FString Response = UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(Path, Request, false);
-		TSharedPtr<FJsonObject> Result;
-		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Response), Result) || !Result->GetBoolField(TEXT("success")))
-			AddError(Response);
-		return Result;
-	};
-	auto* SCS = BP->SimpleConstructionScript.Get();
-	for (int32 Count : {0, 1, 4})
-	{
-		TArray<USCS_Node*> Added;
-		if (Count == 0)
-		{
-			Source = AMassBattleUnitSource::Resolve(BP);
-			Source->Body->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
-			Source->Model->SetRelativeLocation(FVector(300, 0, 0));
-		}
-		ON_SCOPE_EXIT
-		{
-			for (auto* Node : Added)
-				if (SCS->GetAllNodes().Contains(Node)) SCS->RemoveNode(Node);
-			FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
-		};
-		for (int32 i = 0; i < Count; ++i)
-		{
-			auto* Node = SCS->CreateNode(UStaticMeshComponent::StaticClass(), FName(*FString::Printf(TEXT("ExtraMesh%d"), i)));
-			auto* Mesh = CastChecked<UStaticMeshComponent>(Node->ComponentTemplate);
-			Mesh->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
-			Mesh->SetRelativeLocation(FVector(400 * (i + 1), 0, 0));
-			SCS->AddNode(Node);
-			Added.Add(Node);
-		}
-		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
-		auto Result = Submit();
-		if (HasAnyErrors()) return false;
-		Source = AMassBattleUnitSource::Resolve(BP);
-		TestNull(TEXT("No extra native mesh"), Source->Body->GetStaticMesh());
-		TestTrue(TEXT("No stale parent transform"), Source->Model->GetRelativeTransform().Equals(FTransform::Identity));
-		TestTrue(TEXT("Source has the identical imported class"), Source->Model->GetChildActorClass().Get() == Expected);
-		TestTrue(TEXT("Mass uses the identical imported class"), Source->ExportedUnit->Visualize.SoftBindingActorClass.Get() == Expected);
-		for (auto* Node : Added) TestFalse(TEXT("Old component removed"), SCS->GetAllNodes().Contains(Node));
-		Result = Submit();
-		if (HasAnyErrors()) return false;
-		TestTrue(TEXT("Repeated submit is clean"), Result->GetBoolField(TEXT("no_change")) && !Result->GetBoolField(TEXT("saved")) && !Result->GetBoolField(TEXT("model_reimported")));
-		AddInfo(FString::Printf(TEXT("%d stale SCS components, same asset and binding, repeated submit unchanged"), Count));
-	}
+	const FString Path = TEXT("/Game/UnitSource/China/Barracks/AntiTankInfantry/EighthRoute_AntiTankInfantry_BazookaM9_Crew2/BP_Source.BP_Source");
+	const FString Response = UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(Path,
+		TEXT(R"({"Data":{},"options":{"properties_only":true,"rebake_vat":true}})"), false);
+	TSharedPtr<FJsonObject> Result;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Response), Result)
+		|| !TestTrue(*Response, Result->GetBoolField(TEXT("success")))) return false;
+	TestTrue(TEXT("Scene baked to VAT"), Result->GetBoolField(TEXT("vat_rebaked")));
+	auto* Source = AMassBattleUnitSource::Resolve(LoadObject<UBlueprint>(nullptr, *Path));
+	auto* VAT = Source->VATData.Get();
+	const auto& Unit = *Source->ExportedUnit;
+	TestTrue(TEXT("No unit actor binding"), Unit.Visualize.SoftBindingActorClass.IsNull());
+	const auto& LOD = Unit.LODShared.RenderLOD;
+	for (const auto* Band : { &LOD.Data0, &LOD.Data1, &LOD.Data2, &LOD.Data3, &LOD.Data4 })
+		TestTrue(TEXT("Particle LOD"), Band->Representation == ERepresentationMode::Particle);
+	const auto* Renderer = Unit.Visualize.RendererClass.LoadSynchronous()->GetDefaultObject<AMassBattleAgentRenderer>();
+	TestTrue(TEXT("Renderer uses the full scene mesh"), Renderer->AgentMesh.Get() == VAT->GetStaticMesh());
+	TestTrue(TEXT("Both characters and both static parts"), VAT->GetStaticMesh()->GetStaticMaterials().Num() == 4);
+	TestNotNull(TEXT("Bone positions"), VAT->GetBonePositionTexture());
+	TestNotNull(TEXT("Bone rotations"), VAT->GetBoneRotationTexture());
+	TestNotNull(TEXT("Bone weights"), VAT->GetBoneWeightTexture());
+	const auto& Clips = Unit.AnimShared.AnimData;
+	TestTrue(TEXT("Movement clip"), Clips.MoveAnimData.Anim0.X >= 0);
+	TestTrue(TEXT("Attack clip"), Clips.AttackAnimData.Anim0.X >= 0);
+	TestTrue(TEXT("Death clip"), Clips.DeathAnimData.Anim0.X >= 0);
 	return !HasAnyErrors();
 }
 #endif

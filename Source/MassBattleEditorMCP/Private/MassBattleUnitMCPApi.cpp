@@ -5,14 +5,15 @@
 #include "Serialization/MemoryWriter.h"
 #include "MBSTSingleTurretEditorLibrary.h"
 #include "MBSTSingleTurretAsset.h"
-#include "MBSTSceneAnimInstance.h"
+#include "InterchangeAssetImportData.h"
+#include "Engine/Texture2D.h"
 #include "MBSTSingleTurretTypes.h"
 #include "InterchangeManager.h"
 #include "InterchangeProjectSettings.h"
 #include "InterchangeGenericAssetsPipeline.h"
-#include "InterchangeTranslatorBase.h"
-#include "InterchangeSceneNode.h"
-#include "Nodes/InterchangeBaseNodeContainer.h"
+#include "GLTFReader.h"
+#include "GLTFAsset.h"
+#include "GLTFAccessor.h"
 #include "Components/ArrowComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Misc/SecureHash.h"
@@ -1989,30 +1990,6 @@ static FTransform ReleaseToUnitSpace()
 	return FTransform(FQuat::FindBetweenNormals(FVector::RightVector, FVector::ForwardVector));
 }
 
-static FString UnitSceneFolder(const AMassBattleUnitSource* Source, const FString& Digest)
-{
-	return FPackageName::GetLongPackagePath(Source->ExportPath) / TEXT("Model") / TEXT("XForward") / Digest;
-}
-
-static bool IsSourceModelCurrent(AMassBattleUnitSource* Source, const FString& Digest)
-{
-	if (!Source->Model->GetChildActorClass() || !Source->UnitData || !Source->ExportedUnit) return false;
-	const auto* SceneBP = Cast<UBlueprint>(Source->Model->GetChildActorClass()->ClassGeneratedBy);
-	if (!SceneBP || !SceneBP->SimpleConstructionScript->FindSCSNode(TEXT("ModelSpace"))) return false;
-	if (!Source->Model->GetRelativeTransform().Equals(FTransform::Identity) ||
-		Source->Body->GetStaticMesh() || Source->Turret->GetStaticMesh() || Source->Barrel->GetStaticMesh()) return false;
-	auto* BP = CastChecked<UBlueprint>(Source->GetSourceAsset());
-	for (auto* Node : BP->SimpleConstructionScript->GetAllNodes())
-		if (Node->ComponentTemplate->IsA<UMeshComponent>()) return false;
-	return Source->SourceModelDigest == Digest &&
-		Source->Model->GetChildActorClass()->GetOutermost()->GetName() == (UnitSceneFolder(Source, Digest) / TEXT("BP_Scene")) &&
-		Source->UnitData->Visualize.Transform.GetRotation().IsIdentity() &&
-		Source->ExportedUnit->Visualize.Transform.GetRotation().IsIdentity() &&
-		FSoftObjectPath(Source->Model->GetChildActorClass().Get()) == Source->UnitData->Visualize.SoftBindingActorClass.ToSoftObjectPath() &&
-		!Source->UnitData->Visualize.SoftBindingActorClass.IsNull() &&
-		Source->UnitData->Visualize.SoftBindingActorClass == Source->ExportedUnit->Visualize.SoftBindingActorClass;
-}
-
 static FInstancedStruct* FindSingleTurret(UMassBattleAgentConfigDataAsset& Unit)
 {
 	return Unit.ExtraData.MutableSharedFragments.FindByPredicate([](const FInstancedStruct& Entry)
@@ -2106,6 +2083,19 @@ static bool IsRenderInput(const FString& Path)
 		|| Path.StartsWith(TEXT("Visualize.Transform")) || Path == TEXT("Collider.Radius") || Path == TEXT("Collider.Height");
 }
 
+// Local XYZ before animation. Render data excludes the extra culling bounds authored for VAT.
+static FVector ModelSize(const UMassBattleAgentConfigDataAsset& Unit, FVector* MeshSize = nullptr)
+{
+	const UClass* Class = Unit.Visualize.RendererClass.LoadSynchronous();
+	const auto* Renderer = Class ? Class->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
+	UStaticMesh* Mesh = Renderer ? Renderer->AgentMesh.Get() : nullptr;
+	if (!Mesh) return FVector::ZeroVector;
+	FStaticMeshCompilingManager::Get().FinishCompilation({ Mesh });
+	const FVector Size = FVector(Mesh->GetRenderData()->Bounds.BoxExtent) * 2.0 * Renderer->Offset.GetScale3D().GetAbs();
+	if (MeshSize) *MeshSize = Size;
+	return Size * FVector(Unit.Visualize.Transform.GetScale3D()).GetAbs() * Unit.Scaling.Scale;
+}
+
 static bool BakeSourceRenderScale(UMassBattleAgentConfigDataAsset& Unit, const FString& Destination, TSet<FString>* Changes,
 	TArray<UObject*>& AssetsToSave, FString& Error)
 {
@@ -2142,28 +2132,17 @@ static bool BakeSourceRenderScale(UMassBattleAgentConfigDataAsset& Unit, const F
 	}
 	if (bIdentityScale && StaticVATMaterials.IsEmpty()) return true;
 
-	const FString RendererPackage = SourceBlueprint->GetOutermost()->GetName();
-	// English unit folders own their outputs. Reuse them regardless of source name or scale.
-	const bool bUnitFolder = Destination.StartsWith(TEXT("/Game/Unit/")) && Destination.EndsWith(TEXT("/Unit"));
+	// BP_Source owns the inputs. Each Unit folder owns one set of baked outputs.
 	const FString Folder = FPackageName::GetLongPackagePath(Destination);
-	const bool bShared = bUnitFolder && RendererPackage == Folder / TEXT("Renderer");
-	const FString Name = FPackageName::GetShortName(Destination);
 	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get();
-	auto FindOrDuplicate = [&](UObject* Original, const FString& Suffix) -> UObject*
+	auto FindOrDuplicate = [&](UObject* Original, const FString& AssetName) -> UObject*
 	{
-		FString AssetName = Name + Suffix;
-		if (bUnitFolder)
-		{
-			if (Original == SourceMesh) AssetName = bShared ? TEXT("SM_Baked") : TEXT("SM");
-			else if (Original == SourceBlueprint) AssetName = bShared ? TEXT("Renderer_Baked") : TEXT("Renderer");
-			else AssetName = TEXT("MI") + Suffix;
-		}
 		UObject* Existing = LoadObject<UObject>(nullptr, *(Folder / AssetName + TEXT(".") + AssetName));
 		return Existing ? Existing : AssetTools.DuplicateAsset(AssetName, Folder, Original);
 	};
 
-	UStaticMesh* Mesh = Cast<UStaticMesh>(FindOrDuplicate(SourceMesh, TEXT("_BakedScaleMesh")));
-	UBlueprint* RendererBlueprint = Cast<UBlueprint>(FindOrDuplicate(SourceBlueprint, TEXT("_BakedScaleRenderer")));
+	UStaticMesh* Mesh = Cast<UStaticMesh>(FindOrDuplicate(SourceMesh, TEXT("SM_Baked")));
+	UBlueprint* RendererBlueprint = Cast<UBlueprint>(FindOrDuplicate(SourceBlueprint, TEXT("Renderer_Baked")));
 	AMassBattleAgentRenderer* Renderer = RendererBlueprint && RendererBlueprint->GeneratedClass
 		? RendererBlueprint->GeneratedClass->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
 	if (!Mesh || Mesh == SourceMesh || !Renderer || Renderer == SourceRenderer)
@@ -2223,7 +2202,6 @@ static bool BakeSourceRenderScale(UMassBattleAgentConfigDataAsset& Unit, const F
 		Mesh->Sockets.Add(Socket);
 	}
 
-	const TArray<FStaticMaterial> PreviousMaterials = Mesh->GetStaticMaterials();
 	Mesh->SetStaticMaterials(SourceMesh->GetStaticMaterials());
 	TMap<UMaterialInterface*, UMaterialInterface*> BakedMaterials;
 	for (int32 Slot = 0; Slot < SourceMesh->GetStaticMaterials().Num(); ++Slot)
@@ -2250,15 +2228,7 @@ static bool BakeSourceRenderScale(UMassBattleAgentConfigDataAsset& Unit, const F
 			}
 		}
 		if (!bStaticVAT && DecodedBounds.IsEmpty()) continue;
-		UMaterialInstanceConstant* Material = nullptr;
-		if (bUnitFolder && PreviousMaterials.IsValidIndex(Slot))
-		{
-			auto* Previous = Cast<UMaterialInstanceConstant>(PreviousMaterials[Slot].MaterialInterface);
-			if (Previous && Previous != SourceMaterial && Previous->GetOutermost()->GetName().StartsWith(Folder / TEXT("Material/")))
-				Material = Previous;
-		}
-		if (!Material)
-			Material = Cast<UMaterialInstanceConstant>(FindOrDuplicate(SourceMaterial, FString::Printf(TEXT("_BakedScaleMaterial_%d"), Slot)));
+		auto* Material = Cast<UMaterialInstanceConstant>(FindOrDuplicate(SourceMaterial, FString::Printf(TEXT("MI_BakedScaleMaterial_%d"), Slot)));
 		if (!Material || Material == SourceMaterial)
 		{
 			Error = TEXT("Could not create the baked VAT material output.");
@@ -2386,270 +2356,104 @@ static TSharedPtr<FJsonObject> NoUnitChange(UObject* DestinationUnit)
 	return Result;
 }
 
-static UObject* SourceGeometry(UMeshComponent* Component)
+
+// Both sides of a rigid attachment use frame zero of the same Release clip.
+// GLTFCore has already converted axes. Node translations are in metres.
+static TMap<FString, FTransform> ReleasePose(const FString& Filename)
 {
-	if (auto* Skinned = Cast<USkeletalMeshComponent>(Component)) return Skinned->GetSkeletalMeshAsset();
-	if (auto* Static = Cast<UStaticMeshComponent>(Component)) return Static->GetStaticMesh();
-	return nullptr;
+	GLTF::FAsset Scene;
+	GLTF::FFileReader().ReadFile(Filename, false, false, Scene);
+	const auto* Idle = Scene.Animations.FindByPredicate([](const GLTF::FAnimation& Clip) { return Clip.Name == TEXT("Idle"); });
+	for (const auto& Channel : Idle->Channels)
+	{
+		auto& Local = Scene.Nodes[Channel.Target.Node.Index].Transform;
+		const auto& Keys = Idle->Samplers[Channel.Sampler].Output;
+		using EPath = GLTF::FAnimation::EPath;
+		if (Channel.Target.Path == EPath::Rotation)
+		{
+			TArray<FVector4f> Values;
+			Keys.GetQuatArray(Values);
+			const auto& Q = Values[0];
+			Local.SetRotation(FQuat(Q.X, Q.Y, Q.Z, Q.W));
+		}
+		else if (Channel.Target.Path == EPath::Translation || Channel.Target.Path == EPath::Scale)
+		{
+			TArray<FVector3f> Values;
+			Keys.GetCoordArray(Values);
+			if (Channel.Target.Path == EPath::Translation) Local.SetTranslation(FVector(Values[0]));
+			else Local.SetScale3D(FVector(Values[0]));
+		}
+	}
+
+	TMap<FString, FTransform> Pose;
+	auto Visit = [&](auto&& Self, int32 Index, FTransform Parent) -> void
+	{
+		const auto& Node = Scene.Nodes[Index];
+		FTransform World = Node.Transform;
+		World.ScaleTranslation(100.0);
+		World *= Parent;
+		Pose.Add(Node.Name, World);
+		for (int32 Child : Node.Children) Self(Self, Child, World);
+	};
+	for (int32 Root : Scene.Scenes[0].Nodes) Visit(Visit, Root, ReleaseToUnitSpace());
+	return Pose;
 }
 
-static TArray<UMeshComponent*> ModelGeometry(AActor* Actor)
+static void BindReleaseEquipment(UBlueprint* Visual, const TMap<FString, FTransform>& Pose)
 {
-	TArray<UMeshComponent*> Result;
-	Actor->GetComponents(Result, true);
-	Result.RemoveAll([](UMeshComponent* C) { return !SourceGeometry(C) || C->IsVisualizationComponent(); });
-	return Result;
-}
-
-static FString VerifyModel(const TArray<UMeshComponent*>& Parts, AActor* Output, const FTransform& SourceSpace = FTransform::Identity)
-{
-	if (!Output || Parts.IsEmpty()) return TEXT("The model could not be instantiated.");
-	auto Remaining = ModelGeometry(Output);
-	for (auto* Part : Parts)
+	const FName Socket(TEXT("WeaponContainer"));
+	auto* Script = Visual->SimpleConstructionScript.Get();
+	for (auto* Node : Script->GetAllNodes())
 	{
-		const int32 Index = Remaining.IndexOfByPredicate([&](UMeshComponent* Copy)
+		auto* Part = Cast<USkeletalMeshComponent>(Node->ComponentTemplate);
+		if (!Part || Part->GetSkeletalMeshAsset()->GetRefSkeleton().FindBoneIndex(Socket) == INDEX_NONE) continue;
+		for (const TCHAR* Name : {TEXT("Equipment_Actor"), TEXT("Weapon_Actor")})
 		{
-			return SourceGeometry(Part) == SourceGeometry(Copy) &&
-				(Part->GetComponentTransform() * SourceSpace).Equals(Copy->GetComponentTransform()) &&
-				Part->GetMaterials() == Copy->GetMaterials() &&
-				Part->IsVisible() == Copy->IsVisible() && Part->bHiddenInGame == Copy->bHiddenInGame &&
-				Part->GetAttachSocketName() == Copy->GetAttachSocketName();
-		});
-		if (Index == INDEX_NONE)
-		{
-			for (auto* Copy : Remaining)
-				if (SourceGeometry(Part) == SourceGeometry(Copy))
-					return FString::Printf(TEXT("%s differs. Source %s, output %s, materials equal %d, visibility equal %d, socket equal %d"),
-						*Part->GetPathName(), *Part->GetComponentTransform().ToString(), *Copy->GetComponentTransform().ToString(),
-						Part->GetMaterials() == Copy->GetMaterials(), Part->IsVisible() == Copy->IsVisible(), Part->GetAttachSocketName() == Copy->GetAttachSocketName());
-			return TEXT("Missing scene component: ") + Part->GetPathName();
+			if (!Pose.Contains(Name)) continue;
+			auto* Root = Script->FindSCSNode(FName(FString(Name) + TEXT("_DefaultSceneRoot")));
+			Script->FindParentNode(Root)->RemoveChildNode(Root, false);
+			Node->AddChildNode(Root);
+			Root->AttachToName = Socket;
+			CastChecked<USceneComponent>(Root->ComponentTemplate)->SetRelativeTransform(
+				Pose[Name].GetRelativeTransform(Pose[Socket.ToString()]));
 		}
-		Remaining.RemoveAtSwap(Index);
-	}
-	return Remaining.IsEmpty() ? FString() : TEXT("Extra rendered component: ") + Remaining[0]->GetName();
-}
-
-static void AttachWeaponNodesToSocket(UBlueprint* Visual)
-{
-	if (!Visual || !Visual->SimpleConstructionScript || !Visual->GeneratedClass) return;
-	USimpleConstructionScript* SCS = Visual->SimpleConstructionScript.Get();
-	USCS_Node* SkelNode = nullptr;
-	FName AttachBoneName = NAME_None;
-	static const FName BoneCandidates[] = { FName(TEXT("WeaponContainer")), FName(TEXT("Bip001-R-Hand")) };
-	for (USCS_Node* Node : SCS->GetAllNodes())
-	{
-		const auto* SkTmpl = Node ? Cast<USkeletalMeshComponent>(Node->ComponentTemplate) : nullptr;
-		const USkeletalMesh* SkMesh = SkTmpl ? SkTmpl->GetSkeletalMeshAsset() : nullptr;
-		if (!SkMesh) continue;
-		const FReferenceSkeleton& RefSkel = SkMesh->GetRefSkeleton();
-		for (const FName Candidate : BoneCandidates)
-		{
-			if (RefSkel.FindBoneIndex(Candidate) != INDEX_NONE)
-			{
-				SkelNode = Node;
-				AttachBoneName = Candidate;
-				break;
-			}
-		}
-		if (SkelNode) break;
-	}
-	if (!SkelNode || AttachBoneName.IsNone()) return;
-
-	// Collect weapon root nodes (Equipment_Actor / Weapon_Actor) not yet attached to SkelNode
-	TArray<USCS_Node*> WeaponNodes;
-	for (USCS_Node* Node : SCS->GetAllNodes())
-	{
-		if (!Node || Node == SkelNode || Node->AttachToName == AttachBoneName) continue;
-		const FString VarName = Node->GetVariableName().ToString();
-		if (VarName.Contains(TEXT("Equipment_Actor"), ESearchCase::IgnoreCase)
-			|| VarName.Contains(TEXT("Weapon_Actor"), ESearchCase::IgnoreCase))
-		{
-			if (!Node->IsChildOf(SkelNode) && !SkelNode->IsChildOf(Node))
-			{
-				WeaponNodes.Add(Node);
-			}
-		}
-	}
-	if (WeaponNodes.IsEmpty()) return;
-
-	// Spawn a transient preview to measure exact world transforms (RefPose vs Idle-Pose)
-	FPreviewScene TempScene{FPreviewScene::ConstructionValues()};
-	FActorSpawnParameters Spawn;
-	Spawn.ObjectFlags = RF_Transient;
-	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AActor* Preview = TempScene.GetWorld()->SpawnActor<AActor>(Visual->GeneratedClass, FTransform::Identity, Spawn);
-	if (!Preview) return;
-
-	USkeletalMeshComponent* SkComp = nullptr;
-	for (USkeletalMeshComponent* C : TInlineComponentArray<USkeletalMeshComponent*>(Preview))
-	{
-		if (C && C->GetSkeletalMeshAsset() && C->GetSkeletalMeshAsset()->GetRefSkeleton().FindBoneIndex(AttachBoneName) != INDEX_NONE)
-		{
-			SkComp = C;
-			break;
-		}
-	}
-	if (!SkComp) return;
-
-	const FReferenceSkeleton& RefSkel = SkComp->GetSkeletalMeshAsset()->GetRefSkeleton();
-	const int32 BoneIdx = RefSkel.FindBoneIndex(AttachBoneName);
-	FTransform BoneRefCS = FTransform::Identity;
-	for (int32 Cur = BoneIdx; Cur != INDEX_NONE; Cur = RefSkel.GetParentIndex(Cur))
-	{
-		BoneRefCS = BoneRefCS * RefSkel.GetRefBonePose()[Cur];
-	}
-	const FTransform BoneRefWorld = BoneRefCS * SkComp->GetComponentTransform();
-	SkComp->RefreshBoneTransforms();
-	const FTransform BoneCurWorld = SkComp->GetSocketTransform(AttachBoneName, RTS_World);
-
-	bool bModified = false;
-	for (USCS_Node* WeaponNode : WeaponNodes)
-	{
-		const FString VarName = WeaponNode->GetVariableName().ToString();
-		USceneComponent* PreviewComp = nullptr;
-		for (USceneComponent* C : TInlineComponentArray<USceneComponent*>(Preview))
-		{
-			if (C && C->GetName().StartsWith(VarName))
-			{
-				PreviewComp = C;
-				break;
-			}
-		}
-		auto* WeaponTmpl = Cast<USceneComponent>(WeaponNode->ComponentTemplate);
-		if (!PreviewComp || !WeaponTmpl) continue;
-
-		const FTransform WWorld = PreviewComp->GetComponentTransform();
-		const double DistRef = FVector::Dist(WWorld.GetLocation(), BoneRefWorld.GetLocation());
-		const double DistCur = FVector::Dist(WWorld.GetLocation(), BoneCurWorld.GetLocation());
-		const FTransform& BasisBone = (DistRef <= DistCur) ? BoneRefWorld : BoneCurWorld;
-		const FTransform RelToSocket = WWorld.GetRelativeTransform(BasisBone);
-
-		if (USCS_Node* OldParent = SCS->FindParentNode(WeaponNode))
-		{
-			OldParent->RemoveChildNode(WeaponNode, false);
-		}
-		else
-		{
-			SCS->RemoveNode(WeaponNode, false);
-		}
-		SkelNode->AddChildNode(WeaponNode);
-		WeaponNode->AttachToName = AttachBoneName;
-		WeaponTmpl->SetRelativeTransform(RelToSocket);
-		bModified = true;
-	}
-	if (bModified)
-	{
-		Visual->Modify();
 		FKismetEditorUtilities::CompileBlueprint(Visual);
+		return;
 	}
 }
 
-static void SyncSourceMuzzleFromScene(AMassBattleUnitSource* Source, UBlueprint* Visual)
-{
-	if (!Source || !Source->Muzzle || !Visual || !Visual->GeneratedClass || FindSingleTurret(*Source->UnitData)) return;
-	FPreviewScene TempScene{FPreviewScene::ConstructionValues()};
-	FActorSpawnParameters Spawn;
-	Spawn.ObjectFlags = RF_Transient;
-	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AActor* Preview = TempScene.GetWorld()->SpawnActor<AActor>(Visual->GeneratedClass, FTransform::Identity, Spawn);
-	if (!Preview) return;
+#include "MassBattleReleaseScene.inl"
 
-	FTransform MuzzleWorld;
-	bool bFound = false;
-	for (USceneComponent* C : TInlineComponentArray<USceneComponent*>(Preview))
-	{
-		if (!C) continue;
-		const FString Name = C->GetName();
-		if (Name.StartsWith(TEXT("FX_Muzzle")) || Name.StartsWith(TEXT("Muzzle")))
-		{
-			MuzzleWorld = C->GetComponentTransform();
-			bFound = true;
-			if (Name.StartsWith(TEXT("FX_Muzzle"))) break;
-		}
-	}
-	if (!bFound)
-	{
-		for (USkeletalMeshComponent* Sk : TInlineComponentArray<USkeletalMeshComponent*>(Preview))
-		{
-			if (!Sk) continue;
-			for (const FName Sock : { FName(TEXT("FX_Muzzle")), FName(TEXT("Muzzle")) })
-			{
-				if (Sk->DoesSocketExist(Sock))
-				{
-					MuzzleWorld = Sk->GetSocketTransform(Sock, RTS_World);
-					bFound = true;
-					break;
-				}
-			}
-			if (bFound) break;
-		}
-	}
-	if (bFound)
-	{
-		Source->Modify();
-		if (Source->TurretPivot) Source->TurretPivot->SetRelativeTransform(FTransform::Identity);
-		if (Source->BarrelPivot) Source->BarrelPivot->SetRelativeTransform(FTransform::Identity);
-		Source->Muzzle->SetRelativeTransform(FTransform(MuzzleWorld.GetRotation(), MuzzleWorld.GetLocation(), FVector::OneVector));
-	}
-}
-
-static FString ExportSceneModel(AMassBattleUnitSource* Source, TArray<UObject*>& Assets, TSet<FString>* Changes)
+static FString BakeReleaseScene(AMassBattleUnitSource* Source, TArray<UObject*>& Assets, TSet<FString>* Changes)
 {
-	FPreviewScene Scene{FPreviewScene::ConstructionValues()};
-	FActorSpawnParameters Spawn;
-	Spawn.ObjectFlags = RF_Transient;
-	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	auto* Input = Scene.GetWorld()->SpawnActor<AActor>(Source->GetClass(), FTransform::Identity, Spawn);
-	if (!Input) return TEXT("Cannot instantiate the source BP.");
-	auto Parts = ModelGeometry(Input);
-	if (Parts.IsEmpty()) return TEXT("No renderable components in the source BP.");
-	UClass* VisualClass = Source->Model->GetChildActorClass();
-	UBlueprint* Visual = VisualClass ? Cast<UBlueprint>(VisualClass->ClassGeneratedBy) : nullptr;
-	if (!Visual || !VisualClass || !VisualClass->IsChildOf(AMassBattleSceneModel::StaticClass()) || Visual->Status == BS_Error)
-		return TEXT("Invalid scene BP for Mass.");
-	auto* Defaults = VisualClass->GetDefaultObject<AMassBattleSceneModel>();
-	Defaults->Modify();
-	Defaults->SceneAnimation = FindSingleTurret(*Source->UnitData) ? UMBSTSceneAnimInstance::StaticClass() : nullptr;
-	Defaults->Clips.Reset();
-	for (auto* Part : Parts)
+	const FString Folder = FPackageName::GetLongPackagePath(Source->ExportPath);
+	auto* Scene = CastChecked<UBlueprint>(Source->Model->GetChildActorClass()->ClassGeneratedBy);
+	auto Parts = ReleaseScene::PartsFromSource(*Scene->SimpleConstructionScript);
+	auto* VAT = LoadObject<UMassBattleATTDataAsset>(nullptr, *(Folder / TEXT("VAT_Unit.VAT_Unit")));
+	auto* Mesh = VAT->GetStaticMesh();
+	VAT->Modify();
+	const auto Clips = ReleaseScene::Sync(VAT, Parts);
+	FString Error;
+	if (!UMassBattleATTBakeLibrary::BakeSourceScene(VAT, Parts, 1.f, Error)) return Error;
+	auto* Anim = UMassBattleFuncLibEd::CreateAnimDataTexture(VAT->Animations, Folder, TEXT("AnimDataTex_Unit"));
+	Assets.Append({VAT, Mesh, Anim, VAT->GetBonePositionTexture(), VAT->GetBoneRotationTexture(), VAT->GetBoneWeightTexture()});
+
+	auto* Master = LoadObject<UMaterialInterface>(nullptr, TEXT("/MassBattle/Core/AgentRenderer/VAT/M_VATMaster.M_VATMaster"));
+	auto& Slots = Mesh->GetStaticMaterials();
+	for (int32 Index = 0; Index < Slots.Num(); ++Index)
 	{
-		auto* Mesh = Cast<USkeletalMesh>(SourceGeometry(Part));
-		if (!Mesh) continue;
-		auto Clips = UMassBattleFuncLibEd::FindAndFillAnimSequences(Mesh, {},
-			FPackageName::GetLongPackagePath(Mesh->GetOutermost()->GetName()), FString());
-		auto Add = [&](EAnimState State, const TArray<TObjectPtr<UAnimSequence>>& Sequences)
-		{
-			for (UAnimSequence* Sequence : Sequences)
-			{
-				auto& Entry = Defaults->Clips.AddDefaulted_GetRef();
-				Entry.State = State;
-				Entry.Sequence = Sequence;
-			}
-		};
-		Add(EAnimState::Idle, Clips.Idle);
-		Add(EAnimState::Move, Clips.Move);
-		Add(EAnimState::Attacking, Clips.Attack);
-		Add(EAnimState::BeingHit, Clips.Hit);
-		Add(EAnimState::Dying, Clips.Death);
-		Add(EAnimState::Appearing, Clips.Appear);
-		Add(EAnimState::Falling, Clips.Fall);
+		auto* Mat = ReleaseScene::Output<UMaterialInstanceConstant>(Folder, FString::Printf(TEXT("MI_VAT_%d"), Index), Assets);
+		Mat->SetParentEditorOnly(Master);
+		ReleaseScene::Surface(Mat, Slots[Index].MaterialInterface, VAT, Anim);
+		Mesh->SetMaterial(Index, Mat);
 	}
-	const FString Error = VerifyModel(Parts, Scene.GetWorld()->SpawnActor<AActor>(VisualClass, FTransform::Identity, Spawn));
-	if (!Error.IsEmpty()) return Error;
-	AttachWeaponNodesToSocket(Visual);
-	SyncSourceMuzzleFromScene(Source, Visual);
-	Assets.AddUnique(Visual);
+
 	auto& Unit = *Source->UnitData;
 	Unit.Modify();
-	Unit.Visualize.SoftBindingActorClass = VisualClass;
-	Unit.Event.bEnable = true;
-	Unit.Event.bGenerateAnimStateChangeEvent = true;
-	auto& LOD = Unit.LODShared.RenderLOD;
-	for (auto* Band : { &LOD.Data0, &LOD.Data1, &LOD.Data2, &LOD.Data3, &LOD.Data4 })
-		Band->Representation = ERepresentationMode::Actor;
-	if (Changes)
-		for (const TCHAR* Path : { TEXT("Visualize.SoftBindingActorClass"), TEXT("LODShared.RenderLOD"), TEXT("Event.bEnable"), TEXT("Event.bGenerateAnimStateChangeEvent") })
-			Changes->Add(Path);
+	Source->VATData = VAT;
+	Unit.Visualize.RendererClass = LoadClass<AMassBattleAgentRenderer>(nullptr, *(Folder / TEXT("Renderer.Renderer_C")));
+	Unit.AnimShared.AnimData = UMassBattleFuncLibEd::CreateAnimsDataFromSequences(VAT, Clips);
+	if (Changes) Changes->Add(TEXT("Visualize.RendererClass"));
 	return FString();
 }
 
@@ -2694,30 +2498,33 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 	UMassBattleAgentConfigDataAsset* TargetUnit = DestinationUnit ? DestinationUnit : Source->ExportedUnit.Get();
 
 	TArray<UObject*> VatAssetsToSave;
-	const bool bSceneModel = !Source->SourceModelDigest.IsEmpty() || Source->Model->GetChildActorClass() != nullptr;
-	if (bSceneModel && (!Changes || !Imported.IsEmpty() || !TargetUnit))
+	const bool bSceneModel = Source->Model->GetChildActorClass() != nullptr;
+	const bool bBakeScene = bSceneModel && (bRebakeVAT || !Imported.IsEmpty() || !TargetUnit);
+	if (bBakeScene)
 	{
-		const FString ModelError = ExportSceneModel(Source, VatAssetsToSave, Changes);
-		if (!ModelError.IsEmpty()) return MakeErrorJson(ModelError);
+		const FString Error = BakeReleaseScene(Source, VatAssetsToSave, Changes);
+		if (!Error.IsEmpty()) return MakeErrorJson(Error);
 	}
-	const bool bBakeVAT = !bSceneModel && bRebakeVAT && Source->VATData;
-	if (bBakeVAT)
+	// Source markers are in model space. Unattached AtSelf effects use scaled entity-local positions.
+	auto& Unit = *Source->UnitData;
+	if (bSceneModel && !FindSingleTurret(Unit))
 	{
-		USkeletalMesh* ResolvedSkeletalMesh = Source->VATData->SkeletalMesh.LoadSynchronous();
+		const FVector3f Point = Unit.Visualize.Transform.TransformPosition(
+			FVector3f(Source->Muzzle->GetRelativeLocation()) * Unit.Scaling.Scale);
+		for (int32 Index = 0; Index < Unit.Attack.SpawnFx.Num(); ++Index)
 		{
-			FPreviewScene PreviewScene{FPreviewScene::ConstructionValues()};
-			FActorSpawnParameters SpawnParameters;
-			SpawnParameters.ObjectFlags = RF_Transient;
-			SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			AActor* Preview = PreviewScene.GetWorld()->SpawnActor<AActor>(Source->GetClass(), FTransform::Identity, SpawnParameters);
-			USkeletalMeshComponent* Driver = Preview ? Cast<USkeletalMeshComponent>(Source->VATDriver.GetComponent(Preview)) : nullptr;
-			if (Driver && Driver->GetSkeletalMeshAsset())
-			{
-				ResolvedSkeletalMesh = Driver->GetSkeletalMeshAsset();
-			}
+			auto& Effect = Unit.Attack.SpawnFx[Index];
+			if (Effect.SpawnOrigin != ESpawnOrigin::AtSelf || Effect.bAttached) continue;
+			Effect.Transform.SetTranslation(Point);
+			if (Changes) Changes->Add(FString::Printf(TEXT("Attack.SpawnFx.%d.Transform.Translation"), Index));
 		}
-		if (!ResolvedSkeletalMesh)
-			return MakeErrorJson(TEXT("The selected VAT driver must have a SkeletalMesh."));
+	}
+	const bool bBakeSingleMesh = !bSceneModel && bRebakeVAT && Source->VATData;
+	const bool bBakeVAT = bBakeScene || bBakeSingleMesh;
+	if (bBakeSingleMesh)
+	{
+		auto* Script = CastChecked<UBlueprint>(Source->GetSourceAsset())->SimpleConstructionScript.Get();
+		auto* Driver = CastChecked<USkeletalMeshComponent>(Script->FindSCSNode(Source->VATDriver.ComponentProperty)->ComponentTemplate);
 		UClass* RendererClass = Source->UnitData->Visualize.RendererClass.LoadSynchronous();
 		AMassBattleAgentRenderer* Renderer = RendererClass ? RendererClass->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
 		UStaticMesh* Mesh = Renderer ? Renderer->AgentMesh.Get() : nullptr;
@@ -2749,7 +2556,7 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 			FoundAnims.Death = ResolveBucket(OldAnims.DeathAnimData);
 			FoundAnims.Other = ResolveBucket(OldAnims.OtherAnimData);
 		}
-		VatData->SkeletalMesh = ResolvedSkeletalMesh;
+		VatData->SkeletalMesh = Driver->GetSkeletalMeshAsset();
 		VatData->StaticMesh = Mesh;
 		if (!UMassBattleATTBakeLibrary::AnimationToTexture(VatData))
 			return MakeErrorJson(TEXT("Source VAT bake failed."));
@@ -2867,7 +2674,7 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 			for (const TCHAR* Field : {TEXT("Scaling.Scale"), TEXT("Visualize.Transform"), TEXT("Visualize.RendererClass"), TEXT("Collider.Radius"), TEXT("Collider.Height")})
 				Changes->Add(Field);
 	}
-	if (!bSceneModel && Source->bBakeRenderScale && (bScaleChanged || !TargetUnit))
+	if (Source->bBakeRenderScale && (bScaleChanged || !TargetUnit))
 	{
 		BakedUnit.Reset(DuplicateObject<UMassBattleAgentConfigDataAsset>(ExportData, GetTransientPackage()));
 		FString BakeError;
@@ -2931,27 +2738,17 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 				return MakeErrorJson(TEXT("Cannot export field ") + Field.Key);
 		}
 	}
-	if (bSceneModel)
-	{
-		for (const auto& Field : Before)
-		{
-			FResolvedPropertyPath From, To;
-			if (!ResolvePropertyPath(ExportData, Field.Key, From) || !ResolvePropertyPath(Source->ExportedUnit, Field.Key, To)
-				|| !SameExportValue(From, To))
-				return MakeErrorJson(TEXT("Export differs from BP at ") + Field.Key);
-		}
-		if (Source->ExportedUnit->Visualize.SoftBindingActorClass != Source->UnitData->Visualize.SoftBindingActorClass)
-			return MakeErrorJson(TEXT("The exported unit does not bind the source scene."));
-	}
 	if (bBakeVAT) Source->ExportedUnit->Animating.SampleRate = FMath::RoundToInt(Source->VATData->SampleRate);
-	if (!ApplyHealthBarDefaults(Source->ExportedUnit, bSaveAssets, Error)) return MakeErrorJson(Error);
+	// Property deltas do not rebuild unrelated Niagara systems.
+	if ((!Changes || bCreated) && !ApplyHealthBarDefaults(Source->ExportedUnit, bSaveAssets, Error))
+		return MakeErrorJson(Error);
 	if (bSaveAssets)
 	{
 		for (UObject* Asset : Imported) VatAssetsToSave.AddUnique(Asset);
 		for (UObject* Asset : VatAssetsToSave)
 			if (Asset && !SaveAsset(Asset, Error)) return MakeErrorJson(Error);
 	}
-	if (bSaveAssets && (bCreated || bMoved || !Before.IsEmpty() || bRebakeVAT) && !SaveAsset(Source->ExportedUnit, Error)) return MakeErrorJson(Error);
+	if (bSaveAssets && (bCreated || bMoved || !Before.IsEmpty() || bBakeVAT) && !SaveAsset(Source->ExportedUnit, Error)) return MakeErrorJson(Error);
 	TArray<TSharedPtr<FJsonValue>> Diff;
 	for (const auto& Field : Before)
 	{
@@ -2971,7 +2768,7 @@ FString UMassBattleUnitMCPApi::UpdateSource(AMassBattleUnitSource* Source, bool 
 	Result->SetBoolField(TEXT("moved"), bMoved);
 	Result->SetBoolField(TEXT("model_reimported"), !Imported.IsEmpty());
 	Result->SetBoolField(TEXT("vat_rebaked"), bBakeVAT);
-	Result->SetBoolField(TEXT("render_scale_baked"), !bSceneModel && Source->bBakeRenderScale && bScaleChanged);
+	Result->SetBoolField(TEXT("render_scale_baked"), Source->bBakeRenderScale && bScaleChanged);
 	Result->SetArrayField(TEXT("applied_diff"), Diff);
 	Source->LastReport = ToJsonString(Result);
 	auto* Blueprint = CastChecked<UBlueprint>(Source->GetSourceAsset());
@@ -3058,6 +2855,20 @@ FString UMassBattleUnitMCPApi::MCP_UnitGet(const FString& UnitPath, const FStrin
 	Root->SetStringField(TEXT("detail"), GetDetailLabel(Options));
 	Root->SetObjectField(TEXT("default_ignore_policy"), BuildIgnorePolicyJson());
 	Root->SetObjectField(TEXT("Data"), BuildSourceAlignedUnitJson(Unit, Options));
+	bool bModelSize = false;
+	if (Options->TryGetBoolField(TEXT("model_size"), bModelSize) && bModelSize)
+	{
+		FVector MeshSize = FVector::ZeroVector;
+		const FVector RenderedSize = ModelSize(*Unit, &MeshSize);
+		auto Axes = [](FVector Size)
+		{
+			TArray<TSharedPtr<FJsonValue>> Values;
+			for (double Axis : { Size.X, Size.Y, Size.Z }) Values.Add(MakeShared<FJsonValueNumber>(Axis));
+			return Values;
+		};
+		Root->SetArrayField(TEXT("mesh_xyz_uu"), Axes(MeshSize));
+		Root->SetArrayField(TEXT("rendered_xyz_uu"), Axes(RenderedSize));
+	}
 	return ToJsonString(Root);
 }
 
@@ -3213,6 +3024,12 @@ static bool CollectUnitDelta(UObject* Target, UObject* Staged, const TArray<TSha
 			{ Error = TEXT("Invalid field ") + Preview.Path; return false; }
 		if (From.Property->Identical(From.ValuePtr, To.ValuePtr))
 		{
+			// An unchanged authoring scale can still have a stale generated mesh.
+			if (Source && Source->ExportedUnit && Source->bBakeRenderScale && Preview.Path == TEXT("Scaling.Scale")
+				&& !ModelSize(*Source->UnitData).Equals(ModelSize(*Source->ExportedUnit), 0.001))
+			{
+				ExportOnly.Add(Preview.Path);
+			}
 			if (Source && Source->ExportedUnit && !(Source->bBakeRenderScale && IsRenderInput(Preview.Path)))
 			{
 				FResolvedPropertyPath Output;
@@ -3440,12 +3257,14 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 	TStrongObjectPtr<UObject> Staged(DuplicateObject(Unit, GetTransientPackage()));
 	if (!CollectUnitDelta(Unit, Staged.Get(), Patches, Changes, ExportOnly, Diff, Error))
 		AddMergeError(MergeErrors, TEXT("Data"), Error);
-	const bool bModelChanged = Source && bHasModel && !IsSourceModelCurrent(Source, Digest);
+	bool bRebakeVAT = false;
+	Options->TryGetBoolField(TEXT("rebake_vat"), bRebakeVAT);
+	const bool bModelChanged = Source && bHasModel && (bRebakeVAT || Source->SourceModelDigest != Digest);
 	const bool bBakeChanged = Source && bHasBake && Source->bBakeRenderScale != bBake;
 	bool bPropertiesOnly = false, bDryRun = false;
 	Options->TryGetBoolField(TEXT("properties_only"), bPropertiesOnly);
 	Options->TryGetBoolField(TEXT("dry_run"), bDryRun);
-	const bool bUnchanged = (!Source || Source->ExportedUnit) && Diff.IsEmpty() && !bModelChanged && !bBakeChanged && !bChangeExportPath;
+	const bool bUnchanged = (!Source || Source->ExportedUnit) && Diff.IsEmpty() && ExportOnly.IsEmpty() && !bModelChanged && !bBakeChanged && !bChangeExportPath && !bRebakeVAT;
 	if (!MergeErrors.IsEmpty() || bDryRun || bUnchanged)
 	{
 		auto Result = MakeSuccess();
@@ -3470,7 +3289,8 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 		auto* VAT = Source->VATData.Get();
 		auto* Blueprint = CastChecked<UBlueprint>(Source->GetSourceAsset());
 		const FString Folder = FPackageName::GetLongPackagePath(Source->ExportPath);
-		const FString SceneFolder = UnitSceneFolder(Source, Digest);
+		// Interchange shortens asset names to fit the package path. Keep distinct source node names intact.
+		const FString SceneFolder = FString(TEXT("/Game/Unit/Shared/Models")) / Digest;
 		const FString ModelName = TEXT("BP_Scene");
 		const FString ModelPackage = SceneFolder / ModelName;
 		auto* Visual = LoadObject<UBlueprint>(nullptr, *(ModelPackage + TEXT(".") + ModelName), nullptr, LOAD_NoWarn);
@@ -3534,26 +3354,12 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 		auto* Mesh = RendererClass ? RendererClass->GetDefaultObject<AMassBattleAgentRenderer>()->AgentMesh.Get() : nullptr;
 		if (Shared && (!Mesh || Folder.IsEmpty() || !Mesh->GetPathName().StartsWith(Folder + TEXT("/"))))
 			return MakeErrorJson(TEXT("The renderer mesh must belong to the exported unit."));
+		const auto Pose = ReleasePose(Model);
+		const auto& End = Pose[TEXT("FX_Muzzle")];
 		if (Shared)
 		{
-			UE::Interchange::FScopedSourceData SceneSource(Model);
-			UE::Interchange::FScopedTranslator Reader(SceneSource.GetSourceData());
-			UE::Interchange::FScopedBaseNodeContainer SceneNodes;
-			auto* Nodes = SceneNodes.GetBaseNodeContainer();
-			if (!Reader.GetTranslator() || !Reader.GetTranslator()->Translate(*Nodes))
-				return MakeErrorJson(TEXT("Interchange could not load the model scene."));
-			TMap<FString, FTransform> Pose;
-			Nodes->IterateNodesOfType<UInterchangeSceneNode>([&](const FString&, UInterchangeSceneNode* Node)
-			{
-				FTransform Transform;
-				if (Node->GetCustomGlobalTransform(Nodes, ModelSpace, Transform))
-					Pose.Add(Node->GetDisplayLabel(), Transform);
-			});
-			const auto* Yaw = Pose.Find(Pose.Contains(TEXT("Traverse")) ? TEXT("Traverse") : TEXT("Turret_Yaw"));
-			const auto* Pitch = Pose.Find(Pose.Contains(TEXT("Elevation")) ? TEXT("Elevation") : TEXT("Gun_Pitch"));
-			const auto* End = Pose.Find(TEXT("FX_Muzzle"));
-			if (!Yaw || !Pitch || !End)
-				return MakeErrorJson(FString::Printf(TEXT("Incomplete model attachment nodes (%d scene nodes)."), Pose.Num()));
+			const auto* Yaw = &Pose[TEXT("Traverse")];
+			const auto* Pitch = &Pose[TEXT("Elevation")];
 			const FString Name = Mesh->GetName() + TEXT("_Layout");
 			const FString Package = Folder / TEXT("Data") / Name;
 			auto* Layout = LoadObject<UMBSTSingleTurretAsset>(nullptr, *(Package + TEXT(".") + Name), nullptr, LOAD_NoWarn);
@@ -3567,11 +3373,11 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 			Layout->bBodyUsesVAT = VAT != nullptr;
 			if (!VAT && !UMBSTSingleTurretEditorLibrary::RefreshRigidGeometry(Layout, ModelMesh, Error))
 				return MakeErrorJson(Error);
-			const FVector Forward = (End->GetLocation() - Pitch->GetLocation()).GetSafeNormal();
+			const FVector Forward = (End.GetLocation() - Pitch->GetLocation()).GetSafeNormal();
 			if (Forward.IsNearlyZero()) return MakeErrorJson(TEXT("Scene attachment direction is undefined."));
-			const FTransform EffectSocket(Forward.Rotation(), End->GetLocation());
+			const FTransform EffectSocket(Forward.Rotation(), End.GetLocation());
 			Layout->MuzzleTransformObjectSpace = FTransform3f(EffectSocket);
-			if (!UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourcePositions(Layout, Yaw->GetLocation(), Pitch->GetLocation(), End->GetLocation(), Error))
+			if (!UMBSTSingleTurretEditorLibrary::AlignLayoutFromSourcePositions(Layout, Yaw->GetLocation(), Pitch->GetLocation(), End.GetLocation(), Error))
 				return MakeErrorJson(Error);
 			Source->TurretPivot->SetRelativeTransform(*Yaw);
 			Source->BarrelPivot->SetRelativeTransform(Pitch->GetRelativeTransform(*Yaw));
@@ -3580,6 +3386,12 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 			Changes.Add(TEXT("ExtraData.MutableSharedFragments"));
 			Imported.Add(Layout);
 			Imported.Add(Mesh);
+		}
+		else
+		{
+			Source->TurretPivot->SetRelativeTransform(FTransform::Identity);
+			Source->BarrelPivot->SetRelativeTransform(FTransform::Identity);
+			Source->Muzzle->SetRelativeTransform(End);
 		}
 		if (!Visual)
 		{
@@ -3611,15 +3423,7 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 		}
 		if (!Visual || !Visual->GeneratedClass || Visual->Status == BS_Error)
 			return MakeErrorJson(TEXT("UE could not create the model blueprint from the imported scene."));
-		TArray<UMeshComponent*> ImportedParts;
-		for (AActor* Actor : SceneActors)
-			ImportedParts.Append(ModelGeometry(Actor));
-		FActorSpawnParameters Preview;
-		Preview.ObjectFlags = RF_Transient;
-		Preview.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		const FString SceneError = VerifyModel(ImportedParts, Scene.GetWorld()->SpawnActor<AActor>(
-			Visual->GeneratedClass, FTransform::Identity, Preview), ModelSpace);
-		if (!SceneError.IsEmpty()) return MakeErrorJson(SceneError);
+		BindReleaseEquipment(Visual, Pose);
 		Imported.AddUnique(Visual);
 		Source->Modify();
 		Source->Body->SetStaticMesh(nullptr);
@@ -3629,9 +3433,6 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 		Source->Model->SetChildActorClass(Visual->GeneratedClass.Get());
 		ModelUnit.Visualize.Transform.SetRotation(FQuat4f::Identity);
 		Changes.Add(TEXT("Visualize.Transform"));
-		ModelUnit.Visualize.SoftBindingActorClass = Visual->GeneratedClass.Get();
-		Changes.Add(TEXT("Visualize.SoftBindingActorClass"));
-		// The source and Mass both instantiate the same scene class.
 		auto* SCS = Blueprint->SimpleConstructionScript.Get();
 		const TArray<USCS_Node*> Nodes = SCS->GetAllNodes();
 		for (auto* Node : Nodes)
@@ -3685,7 +3486,7 @@ FString UMassBattleUnitMCPApi::MCP_UnitMergeUpdate(const FString& UnitPath, cons
 			Source->Modify();
 			Source->SourceModelDigest = Digest;
 		}
-		const FString Result = UpdateSource(Source, bSaveAssets, bModelChanged, bMove ? nullptr : &Changes, Imported);
+		const FString Result = UpdateSource(Source, bSaveAssets, bRebakeVAT, bMove ? nullptr : &Changes, Imported);
 		if (!ParseObject(Result)->GetBoolField(TEXT("success")))
 		{
 			Source->SourceModelDigest = PreviousDigest;
