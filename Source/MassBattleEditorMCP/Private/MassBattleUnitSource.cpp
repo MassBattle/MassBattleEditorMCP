@@ -101,6 +101,15 @@ AMassBattleUnitSource::AMassBattleUnitSource()
 	Muzzle->ComponentTags.Add(TEXT("MBST_Muzzle"));
 	Muzzle->ArrowColor = FColor::Red;
 	UnitData = CreateDefaultSubobject<UMassBattleAgentConfigDataAsset>(TEXT("UnitData"));
+	AnimationBuckets = {
+		{ TEXT("idle"), TEXT("Idle,Stand") },
+		{ TEXT("move"), TEXT("Walk,Run,Move") },
+		{ TEXT("attack"), TEXT("Attack,Fire,Shoot") },
+		{ TEXT("death"), TEXT("Death,Die") },
+		{ TEXT("hit"), TEXT("Hit") },
+		{ TEXT("fall"), TEXT("Fall") },
+		{ TEXT("appear"), TEXT("Appear") }
+	};
 }
 
 void AMassBattleUnitSource::OnConstruction(const FTransform& Transform)

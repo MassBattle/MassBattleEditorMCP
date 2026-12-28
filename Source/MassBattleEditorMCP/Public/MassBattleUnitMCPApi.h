@@ -23,8 +23,12 @@ class MASSBATTLEEDITORMCP_API UMassBattleUnitMCPApi : public UBlueprintFunctionL
 	GENERATED_BODY()
 
 public:
-	/** Shared implementation for the source Actor's Update action; no new MCP command. */
-	static FString UpdateSource(class AMassBattleUnitSource* Source, bool bSaveAssets, bool bRebakeVAT = true, TSet<FString>* Changes = nullptr, const TArray<UObject*>& Imported = {});
+	/**
+	 * @brief Project an AMassBattleUnitSource Blueprint 1:1 into its exported UMassBattleAgentConfigDataAsset.
+	 * @pre Source != nullptr, Source->HasAnyFlags(RF_ClassDefaultObject), Source->UnitData != nullptr, and Source->GetSourceAsset() is a valid UBlueprint*.
+	 * @note Makes zero assumptions about Model, ModelSpace, Muzzle, Idle, meshes, or materials; an empty Source Actor exports a valid empty Unit. Downstream FX/extension consumers query sockets as needed.
+	 */
+	static FString UpdateSource(class AMassBattleUnitSource* Source, bool bSaveAssets, bool bRebakeVAT = true);
 	static FString DestroySourceUnit(class AMassBattleUnitSource* Source);
 
 	/**
@@ -88,7 +92,16 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitExport(const FString& OptionsJson);
 
-	/** Write unit fields directly. options.dry_run only returns differences. */
+	/**
+	 * @brief 无状态增量写入单位或 BP_Source 字段；目标为 BP_Source 时直接触发 1:1 导出。
+	 * @details 仅修改 UnitDataJson 中显式提及的字段，不缓存摘要、不回滚、不做隐式后处理。
+	 * @param UnitPath 目标单位资产或 AMassBattleUnitSource 蓝图对象路径。
+	 * @param UnitDataJson 包含待写入字段与可选 options/model_path 的 JSON 对象字符串。
+	 * @param bSaveAssets 为 true 时将变更资产落盘保存。
+	 * @pre UnitPath 指向已存在的有效单位资产或 BP_Source；若涉及模型导入，全局 Style 配置 <ProjectDir>/Config/MassBattleUnitStyles/default.massbattle_unit_style.json 已由项目侧配置完整。
+	 * @post 提及的字段原样写入目标对象；若目标为 BP_Source，则 ExportedUnit 与 BP_Source 内容完全 1:1 一致。
+	 * @return 包含写入结果与变更 diff 的 JSON 字符串。
+	**/
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitMergeUpdate(const FString& UnitPath, const FString& UnitDataJson, bool bSaveAssets);
 
@@ -113,6 +126,15 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitCreate(const FString& CreateSpecJson, bool bSaveAssets);
+	/**
+	 * @brief 将 BP_Source 蓝图所见即所得地 1:1 导出为运行时 Mass 单位资产。
+	 * @details 全量复制 BP_Source 的几何、挂点与 UnitData 至 ExportPath 指定的 ExportedUnit，不做差量过滤，也不叠加任何隐式后处理。
+	 * @param SourcePath AMassBattleUnitSource 蓝图资产路径。
+	 * @param bSaveAssets 为 true 时保存导出的单位与关联烘焙资产。
+	 * @pre SourcePath 指向有效的 BP_Source 蓝图，且其内部组件、UnitData 与 ExportPath 已由调用方装配完毕。
+	 * @post ExportedUnit 的全部属性与 BP_Source 保持 1:1 一致。
+	 * @return 包含导出目标路径与执行状态的 JSON 字符串。
+	**/
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitUpdateSource(const FString& SourcePath, bool bSaveAssets);
 
@@ -175,50 +197,4 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Unit")
 	static FString MCP_UnitGetApiStatus();
 	
-		static bool ApplyHealthBarDefaults(class UMassBattleAgentConfigDataAsset* Unit, bool bSaveAssets, FString& Error);
-};
-
-/**
- * @brief Summarize unit styles and preview organization by style / 统计单位风格并预览按风格整理的结果。
- * @details Style indices are unit properties. Style families and folder categories come from the authored asset naming or paths. The reports make it possible to check how a content layout corresponds to the unit data. / 风格索引来自单位属性，风格族和目录类别根据现有资产名称或路径推断。统计结果用来核对内容目录与单位数据的对应关系。
- *
- * @ProductDocument
- * @par Using the result / 如何使用结果
- * Run style_summarize_units to see the distribution, then style_plan_organize_units to obtain destination paths under the selected root. The output is a move list for review. For moving a unit together with its linked generated and source assets, use the editor organization tools. / 先用 style_summarize_units 看分布，再用 style_plan_organize_units 计算指定根目录下的目标路径。返回的是供审阅的移动清单。需要把单位及其关联的来源和生成资产一起移动时，经过编辑器的资产整理接口。
- */
-UCLASS()
-class MASSBATTLEEDITORMCP_API UMassBattleStyleMCPApi : public UBlueprintFunctionLibrary
-{
-	GENERATED_BODY()
-
-public:
-	/**
-	 * @brief style_summarize_units Counts unit assets by style / 按风格统计单位资产。
-	 * @details A folder cleanup can hide that the units actually disagree on style indices. The counts expose naming and index discrepancies before proposing moves. / 目录乱有时是因为单位本身的风格索引也不一致。先统计索引、家族和目录，可以识别有哪些分类问题要在移动前处理。
-	 *
-	 * @ProductDocument
-	 *
-	 * @par Usage / 用法
-	 * Use options to restrict the unit scan. Read the style indices, inferred style families and folder counts before choosing how to reorganize those units. / 用 options 限定扫描范围。调整目录前先查看风格索引、推断出的风格家族和各目录数量。
-	 *
-	 * @param[in] OptionsJson MCP options. Select the unit scan scope. / MCP 的 options，用单位扫描条件限定统计范围。
-	 * @return Unit count and style or folder distributions. / 返回单位总数及风格与目录分布。
-	 */
-	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Style")
-	static FString MCP_StyleSummarizeUnits(const FString& OptionsJson);
-
-	/**
-	 * @brief style_plan_organize_units Previews unit moves based on style / 预览按单位风格整理资产的结果。
-	 * @details A roster-wide style convention needs one proposed home for each unit. This planner groups by style. The editor's asset organization plan follows references from a particular unit. / 全单位库按风格摆放时，需要给每个单位算一个归属目录。这里依据是风格。编辑器的资产整理规划则从一个单位出发追它的引用。
-	 *
-	 * @ProductDocument
-	 *
-	 * @par Usage / 用法
-	 * Set options.target_root and the scan filters, then inspect the suggested destinations by unit. This preview prepares a layout review. / 在 options 中指定 target_root 和扫描范围，再逐个单位核对建议位置，用于审阅整体布局。
-	 *
-	 * @param[in] OptionsJson MCP options. Set target_root for the destination and select source assets through the scan filters. / MCP 的 options。target_root 指定目标根目录，扫描条件决定要整理的单位。
-	 * @return moves with old and proposed object paths. / 返回 moves，每项有当前路径和建议目标路径。
-	 */
-	UFUNCTION(BlueprintCallable, Category = "MassBattleEditorMCP|Style")
-	static FString MCP_StylePlanOrganizeUnits(const FString& OptionsJson);
 };

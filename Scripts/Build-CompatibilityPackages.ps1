@@ -2,7 +2,7 @@
 param(
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'Saved/CompatibilityPackages'),
     [ValidateSet('5.6', '5.7', '5.8')]
-    [string[]]$EngineVersions = @('5.6', '5.7', '5.8')
+    [string[]]$EngineVersions = @('5.6', '5.7', '5.8', '5.9')
 )
 
 $ErrorActionPreference = 'Stop'

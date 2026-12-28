@@ -1,4 +1,9 @@
 // Copyright (c) 2026 Winyunq. All rights reserved.
+/**
+ * @file
+ * @brief 定义编辑器侧单位源蓝图基类 AMassBattleUnitSource 及其导出配置。
+ * @details 作为任意 Actor 到 Mass 单位的所见即所得中转层：蓝图内装配的内容即最终导出的 Mass 单位内容，导出阶段不做猜测与隐式篡改。
+**/
 #pragma once
 
 #include "CoreMinimal.h"
@@ -13,6 +18,8 @@ class UStaticMeshComponent;
 class UArrowComponent;
 class UMaterialInterface;
 class UTexture2D;
+class UNiagaraSystem;
+class UBlueprint;
 
 /** Shared editor export defaults; per-source ExportPath takes precedence. */
 UCLASS(Config=Editor, DefaultConfig, meta=(DisplayName="MassBattle Unit Export"))
@@ -23,6 +30,18 @@ public:
 	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
 	UPROPERTY(Config, EditAnywhere, Category="Export", meta=(LongPackageName))
 	FString ExportRoot = TEXT("/Game/Units");
+
+	UPROPERTY(Config, EditAnywhere, Category="Export|Templates")
+	TSoftObjectPtr<UNiagaraSystem> NiagaraSystemTemplate = TSoftObjectPtr<UNiagaraSystem>(FSoftObjectPath(TEXT("/Game/Unit/Shared/Renderer/HealthBars/NS_RTS_AgentTemplate.NS_RTS_AgentTemplate")));
+
+	UPROPERTY(Config, EditAnywhere, Category="Export|Templates")
+	TSoftObjectPtr<UBlueprint> RendererBlueprintTemplate = TSoftObjectPtr<UBlueprint>(FSoftObjectPath(TEXT("/MassBattle/Core/AgentRenderer/BP_AgentRenderer_Template.BP_AgentRenderer_Template")));
+
+	UPROPERTY(Config, EditAnywhere, Category="Export|Templates")
+	TSoftObjectPtr<UMaterialInterface> VATMasterMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/MassBattle/Core/AgentRenderer/VAT/M_VATMaster.M_VATMaster")));
+
+	UPROPERTY(Config, EditAnywhere, Category="Export|Templates")
+	FString HealthBarPolicyPath = TEXT("MassBattleDataEditor/health_bar_policy.json");
 };
 
 /** Blueprint asset containing source configuration; never a runtime Mass unit. */
@@ -56,6 +75,9 @@ public:
 	TObjectPtr<UMassBattleATTDataAsset> VATData;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Source Animation", meta=(UseComponentPicker, AllowAnyActor))
 	FComponentReference VATDriver;
+	/** Clip-name token rules per animation bucket (idle/move/attack/death/hit/fall/appear), comma-separated; persisted on this Source Actor so Update needs no external JSON. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Source Animation")
+	TMap<FName, FString> AnimationBuckets;
 
 	/** Material reads the shared minimap team buffer; PreviewTeamIndex selects the preview team. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Team Color")
@@ -80,12 +102,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Export", meta=(LongPackageName))
 	FString ExportPath;
 
-	UPROPERTY()
-	FString SourceModelDigest;
+	/** Per-unit template overrides; empty inherits from UMassBattleUnitSourceSettings. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Export|Templates")
+	TSoftObjectPtr<UNiagaraSystem> NiagaraSystemTemplateOverride;
 
-	/** Bake the authored size into the exported mesh and leave the runtime unit at identity scale. */
-	UPROPERTY(EditAnywhere, Category="Export")
-	bool bBakeRenderScale = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Export|Templates")
+	TSoftObjectPtr<UBlueprint> RendererBlueprintTemplateOverride;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Export|Templates")
+	TSoftObjectPtr<UMaterialInterface> VATMasterMaterialOverride;
+
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Export")
 	TObjectPtr<UMassBattleAgentConfigDataAsset> ExportedUnit;
@@ -93,6 +119,11 @@ public:
 	UPROPERTY(VisibleAnywhere, Category="Export", meta=(MultiLine))
 	FString LastReport;
 
+	/**
+	 * @brief 将当前 BP_Source 的全部配置与装配结果原封不动 1:1 导出至 ExportedUnit。
+	 * @pre 本蓝图的网格、挂点标记、UnitData 与 ExportPath 已处于目标终态。
+	 * @post ExportedUnit 全量同步为当前 UnitData 状态并更新 LastReport。
+	**/
 	UFUNCTION(BlueprintCallable, Category="Export", meta=(DisplayName="Update"))
 	void Update();
 

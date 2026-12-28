@@ -132,33 +132,9 @@ FString CommandletDispatchInvocation(const TSharedPtr<FJsonObject>& Invocation)
 	const TSharedPtr<FJsonObject> Params = CommandletInvocationParams(Invocation);
 	const bool bSaveAssets = CommandletBoolFieldByNames(Params, { TEXT("save_assets"), TEXT("bSaveAssets") }, true);
 
-	if (Command == TEXT("MCP_EditorGetStatus") || Command == TEXT("editor_get_status"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorGetStatus();
-	}
 	if (Command == TEXT("MCP_UnitGetApiStatus") || Command == TEXT("unit_get_api_status"))
 	{
 		return UMassBattleUnitMCPApi::MCP_UnitGetApiStatus();
-	}
-	if (Command == TEXT("MCP_EditorPlanCreateVatUnit") || Command == TEXT("editor_plan_create_vat_unit"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorPlanCreateVatUnit(CommandletJsonFieldByNamesAsString(Params, { TEXT("SpecJson"), TEXT("spec") }));
-	}
-	if (Command == TEXT("MCP_EditorValidateCreateVatUnit") || Command == TEXT("editor_validate_create_vat_unit"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorValidateCreateVatUnit(CommandletJsonFieldByNamesAsString(Params, { TEXT("SpecJson"), TEXT("spec") }));
-	}
-	if (Command == TEXT("MCP_EditorApplyCreateVatUnit") || Command == TEXT("editor_apply_create_vat_unit"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorApplyCreateVatUnit(CommandletJsonFieldByNamesAsString(Params, { TEXT("SpecJson"), TEXT("spec") }), bSaveAssets);
-	}
-	if (Command == TEXT("MCP_EditorPlanCreateVatUnitFromSelection") || Command == TEXT("editor_plan_create_vat_unit_from_selection"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorPlanCreateVatUnitFromSelection(CommandletJsonFieldByNamesAsString(Params, { TEXT("OptionsJson"), TEXT("options") }));
-	}
-	if (Command == TEXT("MCP_EditorApplyCreateVatUnitFromSelection") || Command == TEXT("editor_apply_create_vat_unit_from_selection"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorApplyCreateVatUnitFromSelection(CommandletJsonFieldByNamesAsString(Params, { TEXT("OptionsJson"), TEXT("options") }), bSaveAssets);
 	}
 	if (Command == TEXT("MCP_EditorInspectActorAssembly") || Command == TEXT("editor_inspect_actor_assembly"))
 	{
@@ -166,14 +142,6 @@ FString CommandletDispatchInvocation(const TSharedPtr<FJsonObject>& Invocation)
 		Params->TryGetStringField(TEXT("ActorPath"), ActorPath);
 		Params->TryGetStringField(TEXT("actor_path"), ActorPath);
 		return UMassBattleUnitEditorMCPApi::MCP_EditorInspectActorAssembly(ActorPath, CommandletJsonFieldByNamesAsString(Params, { TEXT("OptionsJson"), TEXT("options") }));
-	}
-	if (Command == TEXT("MCP_EditorInspectVatAnimation") || Command == TEXT("editor_inspect_vat_animation"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorInspectVatAnimation(CommandletJsonFieldByNamesAsString(Params, { TEXT("SpecJson"), TEXT("spec") }));
-	}
-	if (Command == TEXT("MCP_EditorPlanCreateVatUnitFromActor") || Command == TEXT("editor_plan_create_vat_unit_from_actor"))
-	{
-		return UMassBattleUnitEditorMCPApi::MCP_EditorPlanCreateVatUnitFromActor(CommandletJsonFieldByNamesAsString(Params, { TEXT("SpecJson"), TEXT("spec") }));
 	}
 	if (Command == TEXT("MCP_EditorApplyCreateVatUnitFromActor") || Command == TEXT("editor_apply_create_vat_unit_from_actor"))
 	{
@@ -198,25 +166,6 @@ FString CommandletDispatchInvocation(const TSharedPtr<FJsonObject>& Invocation)
 		return UMassBattleEffectAssetMCPApi::MCP_EffectAssetReadSummary(
 			AssetPath,
 			CommandletJsonFieldByNamesAsString(Params, { TEXT("OptionsJson"), TEXT("options") }));
-	}
-	if (Command == TEXT("MCP_EditorPlanOrganizeUnitAssets") || Command == TEXT("editor_plan_organize_unit_assets"))
-	{
-		FString UnitPath;
-		Params->TryGetStringField(TEXT("UnitPath"), UnitPath);
-		Params->TryGetStringField(TEXT("unit_path"), UnitPath);
-		return UMassBattleUnitEditorMCPApi::MCP_EditorPlanOrganizeUnitAssets(
-			UnitPath,
-			CommandletJsonFieldByNamesAsString(Params, { TEXT("OptionsJson"), TEXT("options") }));
-	}
-	if (Command == TEXT("MCP_EditorApplyOrganizeUnitAssets") || Command == TEXT("editor_apply_organize_unit_assets"))
-	{
-		FString UnitPath;
-		Params->TryGetStringField(TEXT("UnitPath"), UnitPath);
-		Params->TryGetStringField(TEXT("unit_path"), UnitPath);
-		return UMassBattleUnitEditorMCPApi::MCP_EditorApplyOrganizeUnitAssets(
-			UnitPath,
-			CommandletJsonFieldByNamesAsString(Params, { TEXT("OptionsJson"), TEXT("options") }),
-			bSaveAssets);
 	}
 	if (Command == TEXT("MCP_ProjectileGetApiStatus") || Command == TEXT("projectile_get_api_status"))
 	{

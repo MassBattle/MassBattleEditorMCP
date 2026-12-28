@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import json
 import logging
 import sys
@@ -70,8 +70,6 @@ class UnrealConnection:
             message = json.dumps({"command": command, "params": params or {}}, ensure_ascii=False)
             writer.write(message.encode("utf-8") + b"\0")
             await writer.drain()
-            if writer.can_write_eof():
-                writer.write_eof()
 
             chunks = []
             while True:

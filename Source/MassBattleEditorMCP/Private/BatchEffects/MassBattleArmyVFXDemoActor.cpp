@@ -44,22 +44,22 @@ struct FArmyVFXDemoSpec
 
 #define ARMY_BATCH_SPEC(CategoryName, SourceName, TargetStem, RendererName, SubTypeValue, ScaleValue, AttachedValue, LifeValue, SpeedValue) \
 	{ TEXT(CategoryName), TEXT(SourceName), \
-		TEXT("/Game/ArmyVFX/WinyunqRelease/Effects/NS_MB_" TargetStem "_Batch.NS_MB_" TargetStem "_Batch"), \
-		TEXT("/Game/ArmyVFX/WinyunqRelease/Renderers/" RendererName "." RendererName "_C"), \
+		TEXT("/Game/ArmyVFX/Batch/Effects/NS_MB_" TargetStem "_Batch.NS_MB_" TargetStem "_Batch"), \
+		TEXT("/Game/ArmyVFX/Batch/Renderers/" RendererName "." RendererName "_C"), \
 		SubTypeValue, ScaleValue, 1, {{AttachedValue, 0, 0.0f, LifeValue}, {false, 0, 0.0f, 0.0f}}, SpeedValue }
 
 #define ARMY_HYBRID_SPEC(CategoryName, SourceName, TargetStem, RendererName, SubTypeValue, ScaleValue, AttachedLifeValue) \
 	{ TEXT(CategoryName), TEXT(SourceName), \
-		TEXT("/Game/ArmyVFX/WinyunqRelease/Effects/NS_MB_" TargetStem "_Batch.NS_MB_" TargetStem "_Batch"), \
-		TEXT("/Game/ArmyVFX/WinyunqRelease/Renderers/" RendererName "." RendererName "_C"), \
+		TEXT("/Game/ArmyVFX/Batch/Effects/NS_MB_" TargetStem "_Batch.NS_MB_" TargetStem "_Batch"), \
+		TEXT("/Game/ArmyVFX/Batch/Renderers/" RendererName "." RendererName "_C"), \
 		SubTypeValue, ScaleValue, 2, {{false, 0, 0.0f, FMath::Max(AttachedLifeValue, 1.0f)}, {true, 0, 0.0f, AttachedLifeValue}}, 0.0f }
 
 static const FArmyVFXDemoSpec GArmyVFXDemoSpecs[] =
 {
 	// The second burst preserves the source smoke_after Spawn Time of 0.3 seconds.
 	{ TEXT("Destroyed"), TEXT("NS_Expl_Tank_1"),
-		TEXT("/Game/ArmyVFX/WinyunqRelease/Effects/NS_MB_Expl_Tank_1_Batch.NS_MB_Expl_Tank_1_Batch"),
-		TEXT("/Game/ArmyVFX/WinyunqRelease/Renderers/BP_FxRenderer_ExplTank_Batch.BP_FxRenderer_ExplTank_Batch_C"),
+		TEXT("/Game/ArmyVFX/Batch/Effects/NS_MB_Expl_Tank_1_Batch.NS_MB_Expl_Tank_1_Batch"),
+		TEXT("/Game/ArmyVFX/Batch/Renderers/BP_FxRenderer_ExplTank_Batch.BP_FxRenderer_ExplTank_Batch_C"),
 		97, 0.30f, 2, {{false, 0, 0.0f, 5.0f}, {false, 1, 0.3f, 5.0f}}, 0.0f },
 	ARMY_BATCH_SPEC("Destroyed", "NS_Expl_Tank_Tower_1", "Expl_Tank_Tower_1", "BP_FxRenderer_ExplTankTower_Batch", 98, 0.35f, true, 10.0f, 0.0f),
 	ARMY_BATCH_SPEC("Destroyed", "NS_Fire_Tank_1", "Fire_Tank_1", "BP_FxRenderer_FireTank_Batch", 89, 0.45f, true, 8.0f, 0.0f),
